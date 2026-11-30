@@ -7,6 +7,9 @@ downloading and seeding on live swarms.
 
 ![Big Buck Bunny download](logs/gifs/demo.gif)
 
+Additionally, there is a live walkthrough and demonstration of the repo:
+[Watch the demo](https://youtu.be/bfOIPiwqVsE)
+
 ## Building
 
 Requires CMake 3.16+, GCC 13+ or Clang 17+ (for `std::format`), and the
