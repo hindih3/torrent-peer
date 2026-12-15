@@ -202,6 +202,19 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
   optimistic slot changes hands), so about 32 MiB at worst rather than 60 × 4 MiB.
 
 
+* **Fast resume.** Without it, every start rehashes every piece on disk, even when
+  this client wrote them. On shutdown, the client saves the verified bitfield, the
+  canonical download path, and each file's size and mtime to
+  `~/.local/share/torrent-peer/resume/<infohash>.fastresume`. On the next start, if
+  the path and every file still match, the bitfield is adopted and the recheck is
+  skipped. Anything else (missing, corrupt, or stale cache) falls back to the full
+  recheck, so a bad cache can't make the client trust data it shouldn't. The cache
+  is written to a temp file and renamed into place, so a crash mid-write can't leave
+  a half-written one. The same constructor used to bump every file's mtime on each
+  launch, because `posix_fallocate` updates it even on a file that's already full
+  size, so it now only reserves files that aren't.
+
+
 * **RAII resource ownership.** Every socket and file descriptor is wrapped in
   move-only `UniqueFd`, so nothing can leak or be closed twice. Managers
   have sole ownership of their `UniqueFds`; Session only takes their raw values
@@ -231,6 +244,13 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 - One fd per file for huge torrents can potentially trigger the per-process soft limit
 - Setting `--max-peers` above the system's open-file limit (often 1024) makes
   connections fail with `EMFILE` instead of being capped
+- Fast resume is all or nothing: if the download directory changed or any file's size
+  or mtime differs, the whole cache is discarded and every piece is rehashed, not just
+  the pieces in the changed file
+- Fast resume trusts size and mtime, so a change that keeps both (`touch -r`,
+  `rsync -t`) goes undetected. The cache is also only written on a clean shutdown;
+  after a `kill -9` the old cache stays but no longer matches the files, so the next
+  start rechecks everything
 
 ## References
 
