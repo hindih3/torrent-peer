@@ -49,6 +49,16 @@ inline std::vector<BlockRequest> take_stale(std::vector<PendingRequest>& pending
     return stale;
 }
 
+// convert a 20-byte hash into a 40-character hex string
+inline std::string to_hex(const std::array<uint8_t, 20>& hash) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (uint8_t byte : hash) {
+        oss << std::setw(2) << static_cast<int>(byte);
+    }
+    return oss.str();
+}
+
 [[noreturn]] inline void throw_errno(const std::string& what, int err = errno) {
     throw std::system_error(err, std::generic_category(), what);
 }
