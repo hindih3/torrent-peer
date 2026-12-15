@@ -32,9 +32,15 @@ Session::Session(const TorrentFile& torrent, std::vector<Peer> initial_peers,
       trackers_(torrent, peer_id_, listen_port),
       use_trackers_(use_trackers)
 {
-    for (uint32_t i = 0; i < pieces_.total(); ++i)
-        pieces_.recheck(i, disk_.read_block(i, 0, piece_size(torrent_, i)));
-    log(LogLevel::Debug, "recheck: {}/{}", pieces_.completed(), pieces_.total());
+    if (const auto resumed = disk_.load_resume()) {
+        pieces_.adopt(*resumed);
+        log(LogLevel::Info, "fast resume: {}/{} pieces restored, skipping recheck",
+            pieces_.completed(), pieces_.total());
+    } else {
+        for (uint32_t i = 0; i < pieces_.total(); ++i)
+            pieces_.recheck(i, disk_.read_block(i, 0, piece_size(torrent_, i)));
+        log(LogLevel::Debug, "recheck: {}/{}", pieces_.completed(), pieces_.total());
+    }
 
     completed_ = pieces_.is_complete();
     if (completed_) {
@@ -161,6 +167,11 @@ void Session::run(const std::atomic<bool>& shutdown) {
     }
 
     disk_.sync();
+    try {
+        disk_.save_resume(pieces_.have_bitfield());
+    } catch (const std::exception& e) {
+        log(LogLevel::Warn, "could not save fast resume data: {}", e.what());
+    }
     shutdown_session();
     log(LogLevel::Info, "stopped after {:.1f} s ({}/{} pieces)",
         static_cast<double>(ms_since(started)) / 1000.0, pieces_.completed(), pieces_.total());
