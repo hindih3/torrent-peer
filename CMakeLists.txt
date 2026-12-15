@@ -37,6 +37,7 @@ add_library(torrent_peer_lib STATIC
         src/runtime/session.cpp
         src/runtime/ban/ban_manager.cpp
         src/runtime/disk/disk_manager.cpp
+        src/runtime/disk/fastresume.cpp
         src/runtime/peer/peer_manager.cpp
         src/runtime/piece/piece_manager.cpp
         src/runtime/tracker/tracker_manager.cpp
