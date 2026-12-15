@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
+#include <sys/stat.h>
 
 #include "core/types.hpp"
 
@@ -80,6 +81,7 @@ namespace {
 
 DiskManager::DiskManager(const TorrentFile& torrent, const fs::path& download_dir)
     : torrent_(torrent),
+      fast_resume_(torrent.info_hash),
       piece_length_(static_cast<uint64_t>(torrent.piece_length)),
       total_length_(torrent.total_length),
       piece_count_(static_cast<uint32_t>(torrent.pieces.size())) {
@@ -119,6 +121,9 @@ DiskManager::DiskManager(const TorrentFile& torrent, const fs::path& download_di
 
         if (length > 0) files_.push_back(std::move(entry));
     }
+
+    // only valid once the loop above has created the directories
+    download_dir_ = fs::canonical(download_dir);
 
     if (cursor != total_length_) {
         throw std::runtime_error("file lengths (" + std::to_string(cursor) +
@@ -196,4 +201,43 @@ void DiskManager::sync() const {
     for (const FileEntry& f : files_) {
         if (::fsync(f.file.get()) < 0) throw_errno("fsync " + f.path.string());
     }
+}
+
+std::optional<Bitfield> DiskManager::load_resume() const {
+    auto it = fast_resume_.load(piece_count_);
+
+    if (!it) return std::nullopt;
+    auto& data = *it;
+
+    if (data.download_path != download_dir_) return std::nullopt;
+    if (data.file_stats.size() != files_.size()) return std::nullopt;
+
+    for (size_t i = 0; i < files_.size(); ++i) {
+        struct stat st{};
+        if (::fstat(files_[i].file.get(), &st) < 0) return std::nullopt;
+
+        if (static_cast<uint64_t>(st.st_size)  != data.file_stats[i].size)  return std::nullopt;
+        if (static_cast<uint64_t>(st.st_mtime) != data.file_stats[i].mtime) return std::nullopt;
+    }
+    return data.bitfield;
+}
+
+void DiskManager::save_resume(const Bitfield& have) const {
+    sync();
+    ResumeData data;
+    data.download_path = download_dir_;
+
+    for (const auto& file : files_) {
+        struct stat st{};
+        if (::fstat(file.file.get(), &st) < 0)
+            throw_errno("fstat " + file.path.string());
+
+        data.file_stats.push_back({
+            .size  = static_cast<uint64_t>(st.st_size),
+            .mtime = static_cast<uint64_t>(st.st_mtime)
+        });
+    }
+    data.bitfield = have;
+
+    fast_resume_.save(data);
 }

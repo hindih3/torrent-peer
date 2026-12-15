@@ -2,9 +2,12 @@
 
 #include <filesystem>
 #include <vector>
+#include <optional>
 
+#include "fastresume.hpp"
 #include "metainfo/torrent.hpp"
 #include "core/unique_fd.hpp"
+#include "core/bitfield.hpp"
 #include "core/types.hpp"
 
 class DiskManager {
@@ -17,6 +20,9 @@ public:
     [[nodiscard]] std::vector<uint8_t> read_block(uint32_t piece_index, uint32_t offset, uint32_t length) const;
 
     void sync() const;
+
+    [[nodiscard]] std::optional<Bitfield> load_resume() const;
+    void save_resume(const Bitfield& have) const;
 
     [[nodiscard]] uint64_t total_length() const { return total_length_; }
 
@@ -32,9 +38,12 @@ private:
     template <typename Op>
     void for_each_slice(uint64_t global_offset, uint64_t len, Op op) const;
 
-    std::vector<FileEntry> files_;
-    const  TorrentFile&  torrent_;
-    uint64_t    piece_length_ = 0;
-    uint64_t    total_length_ = 0;
-    uint32_t    piece_count_  = 0;
+    std::vector<FileEntry>       files_;
+    const TorrentFile&         torrent_;
+    std::filesystem::path download_dir_;
+    FastResume             fast_resume_;
+
+    uint64_t piece_length_ = 0;
+    uint64_t total_length_ = 0;
+    uint32_t piece_count_  = 0;
 };
