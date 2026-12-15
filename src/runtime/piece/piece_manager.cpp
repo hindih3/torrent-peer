@@ -120,6 +120,16 @@ bool PieceManager::recheck(const uint32_t index, const std::vector<uint8_t>& dat
     return true;
 }
 
+void PieceManager::adopt(const Bitfield& verified) {
+    if (verified.size() != piece_count_)
+        throw std::invalid_argument("adopt: bitfield size mismatch");
+    if (have_count_ != 0) // throws if adopt() is called when manager isn't fresh
+        throw std::invalid_argument("adopt: manager not empty");
+
+    for (uint32_t i = 0; i < piece_count_; ++i)
+        if (verified.get(i)) mark_have(i);
+}
+
 void PieceManager::mark_have(const uint32_t index) {
     have_.set(index);
     ++have_count_;
