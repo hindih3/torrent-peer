@@ -48,6 +48,10 @@ public:
     bool is_complete() const;
     bool recheck(uint32_t index, const std::vector<uint8_t>& data);
 
+    // take a bitfield whose pieces are already known to be verified (fast
+    // resume), updating every have_* counter. Only valid on a fresh manager
+    void adopt(const Bitfield& verified);
+
     const Bitfield& have_bitfield() const { return have_; }
     bool have_piece(uint32_t index) const { return have_.get(index); }
     uint64_t bytes_left() const { return torrent_.total_length - have_bytes_; }
