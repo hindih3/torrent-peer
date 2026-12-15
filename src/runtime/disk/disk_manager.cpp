@@ -116,7 +116,10 @@ DiskManager::DiskManager(const TorrentFile& torrent, const fs::path& download_di
         entry.offset = cursor;
         entry.length = length;
 
-        reserve(entry.file.get(), entry.length, entry.path);
+        struct stat st{};
+        if (::fstat(entry.file.get(), &st) < 0) throw_errno("fstat " + path.string());
+        if (static_cast<uint64_t>(st.st_size) != entry.length)
+            reserve(entry.file.get(), entry.length, entry.path);
         cursor += length;
 
         if (length > 0) files_.push_back(std::move(entry));
