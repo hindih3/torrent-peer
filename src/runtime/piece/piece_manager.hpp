@@ -86,7 +86,7 @@ private:
     uint32_t have_count_ = 0;
 
     PickStrategy strategy_;
-    std::mt19937 rng_;
+    std::minstd_rand rng_;
 
     std::unordered_map<uint32_t, PartialPiece> active_;
 

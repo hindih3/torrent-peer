@@ -124,7 +124,7 @@ private:
     std::vector<uint16_t>   piece_frequency_;
     std::vector<uint32_t>   ids_;
     std::optional<uint32_t> optimistic_;
-    std::mt19937            rng_;
+    std::minstd_rand        rng_;
     size_t inbound_at_   = 0;
     size_t inbound_len_  = 0;
     size_t outbound_at_  = 0;
