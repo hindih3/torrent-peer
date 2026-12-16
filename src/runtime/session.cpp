@@ -106,7 +106,7 @@ void Session::run(const std::atomic<bool>& shutdown) {
             if (stale.empty()) continue;
             log(LogLevel::Debug, "peer {}: {} request(s) timed out", id, stale.size());
             c.snubbed = true;
-            pieces_.release(stale);
+            pieces_.release(stale, id);
         }
 
         if (pieces_.is_complete() && !completed_) {
@@ -188,7 +188,7 @@ void Session::dispatch(const PeerEvent& ev) {
         case PeerEvent::Request: on_request(ev);    break;
 
         case PeerEvent::Choke:
-        case PeerEvent::Dropped: pieces_.release(ev.released); break;
+        case PeerEvent::Dropped: pieces_.release(ev.released, ev.peer_id); break;
 
         case PeerEvent::Unchoke: break;
     }

@@ -26,20 +26,23 @@ public:
     // Given a peer's bitfield, return the next block to request, or nullopt
     // if there's nothing we still need. Pieces already in progress come
     // first; a new piece is chosen by the strategy given at construction.
-    // Pieces whose owner differs from 'tag' are skipped.
+    // Pieces whose owner differs from 'peer_id' are skipped. Once every
+    // missing block has been handed out (endgame), blocks still in flight
+    // are offered again, to at most kMaxAssigned peers each and never twice
+    // to the same peer.
     std::optional<BlockRequest> pick_block(const Bitfield& peer_has,
                                            const std::vector<uint16_t>& availability,
-                                           uint32_t tag);
+                                           uint32_t peer_id);
 
     // file an arrived block; if it completes and verifies a piece,
     // return it (moved out) for the caller to write to disk, else nullopt
     BlockResult on_block(const Block& block);
 
-    // return given-up requests to the pool: each block still Requested goes
-    // back to Missing; blocks already Received, or in pieces that have since
-    // completed, are left alone. Relies on every Requested block being in
-    // exactly one peer's pending list (breaks with endgame mode)
-    void release(std::span<const BlockRequest> reqs);
+    // 'peer_id' gives up these requests: it is removed from each block's
+    // assigned peers, and a block nobody holds any more goes back to Missing.
+    // Blocks already Received, or in pieces that have since completed, are
+    // left alone
+    void release(std::span<const BlockRequest> reqs, uint32_t peer_id);
 
     // reserve an active piece for 'owner', or open it to everyone again
     // with nullopt. Does nothing if the piece isn't active
@@ -65,6 +68,9 @@ private:
     struct PartialPiece {
         std::vector<uint8_t> data;
         std::vector<BlockState> states;
+        // assigned[b] = ids of the peers currently holding a request for
+        // block b; same length as states, cleared once b is Received
+        std::vector<std::vector<uint32_t>> assigned;
         uint32_t received = 0;
 
         // opaque tag set by the caller. When filled, pick_block()
@@ -72,7 +78,11 @@ private:
         std::optional<uint32_t> owner;
     };
 
-    std::optional<BlockRequest> next_missing(uint32_t index, PartialPiece& pp) const;
+    std::optional<BlockRequest> next_missing(uint32_t index,
+                                             PartialPiece& pp,
+                                             uint32_t peer_id) const;
+    std::optional<BlockRequest> endgame_block(const Bitfield& peer_has, uint32_t peer_id);
+    BlockRequest block_request(uint32_t index, uint32_t b) const;
 
     std::optional<uint32_t> rarest_first(const Bitfield& peer_has,
                                          const std::vector<uint16_t>& availability);
@@ -80,6 +90,8 @@ private:
 
     const TorrentFile& torrent_;
     uint32_t piece_count_;
+
+    bool endgame_mode_ = false;
 
     Bitfield have_;
     uint64_t have_bytes_ = 0;
