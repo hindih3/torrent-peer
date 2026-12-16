@@ -93,7 +93,7 @@ private:
         const TrackerSession& t, TrackerEvent e, const std::string& peer_id,
         const std::array<uint8_t,20>& info_hash, uint16_t port, const AnnounceParams &p);
 
-    uint32_t next_random();
+    static uint32_t next_random();
 
     static void open_socket(TrackerSession &t, const sockaddr_in &addr);
 
@@ -119,7 +119,6 @@ private:
     uint16_t listen_port_;
     std::vector<uint8_t> buf_ = std::vector<uint8_t>(65536);
     bool download_complete_ = false;
-    std::mt19937 rng_;
     uint32_t key_;
     bool stopping_ = false;
 };

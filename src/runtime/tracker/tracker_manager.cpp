@@ -117,8 +117,7 @@ TrackerManager::TrackerManager(const TorrentFile& torrent,
     : torrent_(torrent),
       peer_id_(std::move(peer_id)),
       listen_port_(listen_port),
-      rng_(std::random_device{}()),
-      key_(static_cast<uint32_t>(rng_()))
+      key_(std::random_device{}())
 {
     log(LogLevel::Debug, "initialising tracker manager (listen port {}, {} announce tier(s))",
         listen_port_, torrent.announce_list.size());
@@ -262,8 +261,9 @@ std::vector<uint8_t> TrackerManager::build_announce_request(
 }
 
 uint32_t TrackerManager::next_random() {
+    static std::random_device rd;
     std::uniform_int_distribution<uint32_t> dist;
-    return dist(rng_);
+    return dist(rd);
 }
 
 void TrackerManager::open_socket(TrackerSession& t, const sockaddr_in& addr) {
