@@ -4,7 +4,15 @@
 #include <cassert>
 #include <cstring>
 #include <limits>
+#include <ranges>
+
+#include "core/log.hpp"
 #include "core/sha1.hpp"
+
+namespace {
+    // endgame: most peers that may hold a request for the same block at once
+    constexpr size_t kMaxAssigned = 3;
+}
 
 PieceManager::PieceManager(const TorrentFile& torrent, PickStrategy strategy) :
     torrent_(torrent),
@@ -17,12 +25,12 @@ PieceManager::PieceManager(const TorrentFile& torrent, PickStrategy strategy) :
 std::optional<BlockRequest>
 PieceManager::pick_block(const Bitfield& peer_has,
                          const std::vector<uint16_t>& availability,
-                         const uint32_t tag) {
+                         const uint32_t peer_id) {
     // finish in-progress pieces first, skipping ones reserved for someone else
     for (auto& [index, pp] : active_) {
         if (!peer_has.get(index)) continue;
-        if (pp.owner && *pp.owner != tag) continue;
-        if (auto r = next_missing(index, pp)) return r;
+        if (pp.owner && *pp.owner != peer_id) continue;
+        if (auto r = next_missing(index, pp, peer_id)) return r;
     }
 
     std::optional<uint32_t> index;
@@ -34,9 +42,9 @@ PieceManager::pick_block(const Bitfield& peer_has,
             index = sequential(peer_has);
             break;
     }
-    if (!index) return std::nullopt;
+    if (!index) return endgame_block(peer_has, peer_id);
 
-    return next_missing(index.value(), activate(index.value()));
+    return next_missing(index.value(), activate(index.value()), peer_id);
 }
 
 BlockResult PieceManager::on_block(const Block& block) {
@@ -60,6 +68,7 @@ BlockResult PieceManager::on_block(const Block& block) {
 
     ++pp.received;
     pp.states[b] = BlockState::Received;
+    pp.assigned[b].clear();
 
     if (pp.received < pp.states.size())             return {Incomplete};
 
@@ -76,7 +85,7 @@ BlockResult PieceManager::on_block(const Block& block) {
     return {PieceVerified, std::move(done)};
 }
 
-void PieceManager::release(std::span<const BlockRequest> reqs) {
+void PieceManager::release(std::span<const BlockRequest> reqs, const uint32_t peer_id) {
     for (const auto& req : reqs) {
         auto it = active_.find(req.piece_index);
         if (it == active_.end()) continue;           // piece completed since
@@ -86,7 +95,9 @@ void PieceManager::release(std::span<const BlockRequest> reqs) {
         assert(req.offset % kBlockSize == 0);        // verifying our own request
         if (b >= pp.states.size()) continue;
 
-        if (pp.states[b] == BlockState::Requested)
+        auto& assigned = pp.assigned[b];
+        std::erase(assigned, peer_id);
+        if (assigned.empty() && pp.states[b] == BlockState::Requested)
             pp.states[b] = BlockState::Missing;
     }
 }
@@ -97,17 +108,68 @@ void PieceManager::set_owner(const uint32_t index, const std::optional<uint32_t>
     it->second.owner = owner;
 }
 
-std::optional<BlockRequest> PieceManager::next_missing(uint32_t index, PartialPiece& pp) const {
+std::optional<BlockRequest> PieceManager::next_missing(uint32_t index,
+                                                       PartialPiece& pp,
+                                                       uint32_t peer_id) const {
     for (uint32_t b = 0; b < pp.states.size(); ++b) {
         if (pp.states[b] != BlockState::Missing) continue;
         pp.states[b] = BlockState::Requested;
-
-        uint32_t offset = b * kBlockSize;
-        uint32_t length = static_cast<uint32_t>(std::min<uint64_t>(
-            kBlockSize, piece_size(torrent_, index) - offset));
-        return BlockRequest{.piece_index = index, .offset = offset, .length = length};
+        pp.assigned[b].push_back(peer_id);
+        return block_request(index, b);
     }
     return std::nullopt;
+}
+
+// Endgame: only once every piece is done or in progress and no block is
+// waiting for a taker. Then re-offer the block held by the fewest peers
+// (under the cap, not already held by this peer) in a piece this peer has.
+std::optional<BlockRequest> PieceManager::endgame_block(const Bitfield& peer_has,
+                                                        const uint32_t peer_id) {
+    if (have_count_ + active_.size() != piece_count_) return std::nullopt;
+    for (const auto &pp: active_ | std::views::values)
+        if (std::ranges::find(pp.states, BlockState::Missing) != pp.states.end())
+            return std::nullopt;
+
+    if (!endgame_mode_) {
+        endgame_mode_ = true;
+        log(LogLevel::Debug, "entered endgame, {} pieces in flight", active_.size());
+    }
+    PartialPiece* best_pp = nullptr;
+    uint32_t best_index = 0;
+    uint32_t best_b = 0;
+    size_t best_count = kMaxAssigned;           // a block needs fewer than this
+
+    for (auto& [index, pp] : active_) {
+        if (!peer_has.get(index)) continue;
+        if (pp.owner && *pp.owner != peer_id) continue;
+
+        for (uint32_t b = 0; b < pp.states.size(); ++b) {
+            if (pp.states[b] == BlockState::Received) continue;
+            const auto& assigned = pp.assigned[b];
+            if (assigned.size() >= best_count) continue;
+            if (std::ranges::find(assigned, peer_id) != assigned.end()) continue;
+
+            best_pp = &pp;
+            best_index = index;
+            best_b = b;
+            best_count = assigned.size();
+        }
+    }
+
+    if (!best_pp) return std::nullopt;
+    best_pp->assigned[best_b].push_back(peer_id);
+
+    log(LogLevel::Debug, "endgame: piece {} off {} -> peer {} ({} holders)",
+        best_index, best_b * kBlockSize, peer_id, best_pp->assigned[best_b].size());
+
+    return block_request(best_index, best_b);
+}
+
+BlockRequest PieceManager::block_request(const uint32_t index, const uint32_t b) const {
+    const uint32_t offset = b * kBlockSize;
+    const uint32_t length = static_cast<uint32_t>(std::min<uint64_t>(
+        kBlockSize, piece_size(torrent_, index) - offset));
+    return BlockRequest{.piece_index = index, .offset = offset, .length = length};
 }
 
 bool PieceManager::is_complete() const {
@@ -141,6 +203,7 @@ PieceManager::PartialPiece& PieceManager::activate(uint32_t index) {
     const uint64_t len = piece_size(torrent_, index);
     pp.data.resize(len);
     pp.states.resize((len + kBlockSize - 1) / kBlockSize);
+    pp.assigned.resize(pp.states.size());
     return active_.emplace(index, std::move(pp)).first->second;
 }
 
