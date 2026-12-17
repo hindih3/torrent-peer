@@ -230,15 +230,14 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 - Protocol encryption (MSE/PE)
 - IPv6
 - One torrent per process
-- Endgame mode, so the last few pieces can be slow
 - Bandwidth limits
 - POSIX only (`poll`, `pwrite`, `posix_fallocate`); works under WSL
 
 **Known issues**
-
-- A peer that stops sending without choking holds all its pipelined requests (up
-  to 32 blocks) until the 15 s request timeout, then one block at a time (no endgame
-  mode). With `--pick sequential`, this leaves a gap in the file until the timeout
+- A peer that stops sending without choking holds its pipelined requests (up to
+  32 blocks) until the 15 s request timeout. Endgame mode only re-requests them
+  at the end of the download, so with `--pick sequential` this can still leave a
+  gap mid-file until the timeout
 - Requests that arrive while a peer's write queue is full (4 MiB) are dropped
   rather than deferred, so that peer has to wait for its own timeout to ask again
 - One fd per file for huge torrents can potentially trigger the per-process soft limit
@@ -251,6 +250,8 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
   `rsync -t`) goes undetected. The cache is also only written on a clean shutdown;
   after a `kill -9` the old cache stays but no longer matches the files, so the next
   start rechecks everything
+- In endgame, a duplicate block that arrives before its cancel is still counted
+  in the `downloaded` total reported to trackers
 
 ## References
 
