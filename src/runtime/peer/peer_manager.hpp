@@ -83,6 +83,7 @@ public:
     void send_bitfield(uint32_t peer_id, const Bitfield& our_have);
     void send_piece(uint32_t peer_id, uint32_t index, uint32_t begin,
                     const std::vector<uint8_t>& data);
+    void send_cancel(uint32_t peer_id, const BlockRequest& req);
     void broadcast_have(uint32_t index);
 
     // drop every connection from 'host' and refuse it from now on, inbound

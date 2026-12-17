@@ -57,7 +57,7 @@ namespace {
         return msg;
     }
 
-    std::vector<uint8_t> build_request(const BlockRequest& req) {
+    std::vector<uint8_t> build_block_msg(uint8_t id, const BlockRequest& req) {
         std::vector<uint8_t> payload(12);
         uint32_t index  = htonl(req.piece_index);
         uint32_t offset = htonl(req.offset);
@@ -65,7 +65,7 @@ namespace {
         std::memcpy(payload.data(),     &index,  4);
         std::memcpy(payload.data() + 4, &offset, 4);
         std::memcpy(payload.data() + 8, &length, 4);
-        return build_message(MsgRequest, payload);
+        return build_message(id, payload);
     }
 
     // drop queued piece messages for which 'match(index, begin, length)' is true.
@@ -542,6 +542,23 @@ void PeerManager::send_piece(uint32_t peer_id, uint32_t index,
     send_to(peer_id, build_message(MsgPiece, payload));
 }
 
+void PeerManager::send_cancel(uint32_t peer_id, const BlockRequest& req) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;                 // peer gone; nothing to cancel
+
+    auto& pending = it->second.pending;
+    const auto match = std::ranges::find_if(pending, [&](const PendingRequest& p) {
+        return p.req.piece_index == req.piece_index && p.req.offset == req.offset
+            && p.req.length == req.length;
+    });
+    if (match == pending.end()) return;             // already answered or timed out
+    pending.erase(match);
+
+    log(LogLevel::Trace, "peer {} -> cancel piece {} off {} len {}",
+        peer_id, req.piece_index, req.offset, req.length);
+    send_to(peer_id, build_block_msg(MsgCancel, req));
+}
+
 void PeerManager::send_unchoke(uint32_t peer_id) {
     auto it = conns_.find(peer_id);
     if (it == conns_.end()) return;
@@ -556,7 +573,7 @@ void PeerManager::send_request(uint32_t peer_id, const BlockRequest& req) {
     it->second.pending.push_back({.req = req, .sent_at = std::chrono::steady_clock::now()});
     log(LogLevel::Trace, "peer {} -> request piece {} off {} len {}",
         peer_id, req.piece_index, req.offset, req.length);
-    send_to(peer_id, build_request(req));
+    send_to(peer_id, build_block_msg(MsgRequest, req));
 }
 
 void PeerManager::broadcast_have(uint32_t index) {
