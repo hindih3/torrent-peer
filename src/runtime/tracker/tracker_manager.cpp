@@ -27,13 +27,6 @@ namespace {
         return ntohl(v);
     }
 
-    struct AnnounceReply {
-        enum Kind { Ignore, Ok, Error } kind = Ignore;
-        uint32_t interval = 0, leechers = 0, seeders = 0;
-        std::vector<Peer> peers;
-        std::string error;
-    };
-
     // pure function that only extracts meaning. Doesn't alter sockets or state
     AnnounceReply parse_announce_reply(const uint8_t* buf, size_t n, uint32_t expect_txn) {
         AnnounceReply r;
@@ -84,6 +77,7 @@ namespace {
             throw std::runtime_error("No port in tracker URL: " + url);
 
         return {
+            TrackerScheme::Udp,
             rest.substr(0, colon),
             rest.substr(colon + 1)
         };

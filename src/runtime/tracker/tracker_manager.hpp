@@ -23,7 +23,11 @@ enum TrackerEvent : uint8_t {
 
 enum Reported : uint8_t { ReportedNothing, ReportedStarted, ReportedCompleted };
 
+enum class TrackerScheme : uint8_t { Udp, Http };
+
 struct TrackerAddress {
+    TrackerScheme scheme;
+
     std::string host;
     std::string port;
 };
