@@ -28,6 +28,13 @@ struct TrackerAddress {
     std::string port;
 };
 
+struct AnnounceReply {
+    enum Kind { Ignore, Ok, Error } kind = Ignore;
+    uint32_t interval = 0, leechers = 0, seeders = 0;
+    std::vector<Peer> peers;
+    std::string error;
+};
+
 enum class TrackerState {
     Disconnected,   // no valid connection_id; must connect
     Resolving,      // DNS lookup running on a worker thread
@@ -99,13 +106,14 @@ private:
 
     static void fail_backoff(TrackerSession& t);
 
-    void send_connect(TrackerSession& t);
+    static void send_connect(TrackerSession& t);
     [[nodiscard]] static bool recv_connect(TrackerSession& t);
 
     [[nodiscard]] TrackerEvent pending_event(const TrackerSession& t) const;
 
     void send_announce(TrackerSession& t, const AnnounceParams& stats);
     [[nodiscard]] bool recv_announce(TrackerSession& t, std::vector<Peer>& out);
+    [[nodiscard]] static bool handle_announce_reply(TrackerSession& t, AnnounceReply&& r, std::vector<Peer>& out);
 
     void advance(TrackerSession& t, const AnnounceParams& stats,std::chrono::steady_clock::time_point now);
 

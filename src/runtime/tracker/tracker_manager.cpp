@@ -441,45 +441,52 @@ bool TrackerManager::recv_announce(TrackerSession& t, std::vector<Peer>& out) {
 
         AnnounceReply r = parse_announce_reply(buf_.data(), static_cast<size_t>(n),
                                                t.transaction_id);
-
         if (r.kind == AnnounceReply::Ignore) {
             log(LogLevel::Trace, "ignoring {} byte datagram from {}:{}",
                 n, t.address.host, t.address.port);
             continue;                                // keep draining
         }
-        if (r.kind == AnnounceReply::Error) {
-            log(LogLevel::Warn, "{}:{} tracker error: {}",
-                t.address.host, t.address.port, r.error);
-            return false;
-        }
-        if (t.in_flight == EventStopped) {
-            log(LogLevel::Info, "{}:{} acknowledged stopped",
-                t.address.host, t.address.port);
-            t.state = TrackerState::Stopped;
-            t.sock.reset();
-            return true;
-        }
 
-        if (t.in_flight == EventStarted)   t.reported = ReportedStarted;
-        if (t.in_flight == EventCompleted) t.reported = ReportedCompleted;
+        return handle_announce_reply(t, std::move(r), out);
+    }
+}
 
-        const uint32_t interval = r.interval == 0 ? 1800u : r.interval;   // std::clamp needs all
-        t.interval = std::clamp(interval, 300u, 86400u);        // 3 args the same type
-        t.seeders  = r.seeders;
-        t.leechers = r.leechers;
-        t.retries  = 0;
-
-        t.state       = TrackerState::Idle;
-        t.next_action = std::chrono::steady_clock::now() + std::chrono::seconds(t.interval);
-
-        log(LogLevel::Info, "{}:{}: {} peers, {} seeders, {} leechers, next announce in {}s",
-            t.address.host, t.address.port, r.peers.size(),
-            t.seeders, t.leechers, t.interval);
-
-        out.insert(out.end(), std::make_move_iterator(r.peers.begin()),
-                              std::make_move_iterator(r.peers.end()));
+// Applies a reply that matched our transaction (never Ignore).
+// Returns false only when the caller must fail_backoff.
+bool TrackerManager::handle_announce_reply(TrackerSession& t, AnnounceReply&& r,
+                                           std::vector<Peer>& out) {
+    if (r.kind == AnnounceReply::Error) {
+        log(LogLevel::Warn, "{}:{} tracker error: {}",
+            t.address.host, t.address.port, r.error);
+        return false;
+    }
+    if (t.in_flight == EventStopped) {
+        log(LogLevel::Info, "{}:{} acknowledged stopped",
+            t.address.host, t.address.port);
+        t.state = TrackerState::Stopped;
+        t.sock.reset();
         return true;
     }
+
+    if (t.in_flight == EventStarted)   t.reported = ReportedStarted;
+    if (t.in_flight == EventCompleted) t.reported = ReportedCompleted;
+
+    const uint32_t interval = r.interval == 0 ? 1800u : r.interval;   // std::clamp needs all
+    t.interval = std::clamp(interval, 300u, 86400u);        // 3 args the same type
+    t.seeders  = r.seeders;
+    t.leechers = r.leechers;
+    t.retries  = 0;
+
+    t.state       = TrackerState::Idle;
+    t.next_action = std::chrono::steady_clock::now() + std::chrono::seconds(t.interval);
+
+    log(LogLevel::Info, "{}:{}: {} peers, {} seeders, {} leechers, next announce in {}s",
+        t.address.host, t.address.port, r.peers.size(),
+        t.seeders, t.leechers, t.interval);
+
+    out.insert(out.end(), std::make_move_iterator(r.peers.begin()),
+                          std::make_move_iterator(r.peers.end()));
+    return true;
 }
 
 void TrackerManager::drain(TrackerSession& t) {
