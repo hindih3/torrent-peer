@@ -1,7 +1,6 @@
 #pragma once
 #include "metainfo/torrent.hpp"
 
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <random>
