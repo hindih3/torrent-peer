@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <ranges>
+#include <utility>
 
 #include "core/log.hpp"
 #include "core/sha1.hpp"
@@ -68,21 +69,21 @@ BlockResult PieceManager::on_block(const Block& block) {
 
     ++pp.received;
     pp.states[b] = BlockState::Received;
-    pp.assigned[b].clear();
+    auto holders = std::exchange(pp.assigned[b], {});
 
-    if (pp.received < pp.states.size())             return {Incomplete};
+    if (pp.received < pp.states.size())             return {Incomplete, {}, std::move(holders)};
 
     if (!verify(block.piece_index, pp.data)) {
         for (auto& s : pp.states) s = BlockState::Missing;
         pp.received = 0;
         // copied, not moved: pp.data stays allocated for the retry
-        return {PieceFailed, {block.piece_index, pp.data}};
+        return {PieceFailed, {block.piece_index, pp.data}, std::move(holders)};
     }
 
     CompletedPiece done{block.piece_index, std::move(pp.data)};
     active_.erase(it);
     mark_have(block.piece_index);
-    return {PieceVerified, std::move(done)};
+    return {PieceVerified, std::move(done), std::move(holders)};
 }
 
 void PieceManager::release(std::span<const BlockRequest> reqs, const uint32_t peer_id) {

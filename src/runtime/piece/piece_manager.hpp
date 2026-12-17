@@ -17,6 +17,8 @@ enum class BlockStatus { Incomplete, Rejected,  PieceVerified, PieceFailed };
 struct BlockResult {
     BlockStatus status = BlockStatus::Incomplete;
     CompletedPiece piece{}; // filled on Verified / Failed
+    std::vector<uint32_t> holders{}; // peers that held a request for this block,
+                                     // sender included; empty on Rejected
 };
 
 class PieceManager {
