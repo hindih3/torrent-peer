@@ -114,6 +114,9 @@ class FakePeer:
         self.requests = 0
         self.served = 0
         self.protocol_errors = 0  # anything a well-behaved client shouldn't send
+        self.cancels = 0
+        self.repeats = 0          # requests for a block this peer was already asked for
+        self.asked = set()        # (index, begin, length) of every valid request
         self.link = "never connected"
 
     def sock(self):
@@ -180,8 +183,8 @@ class FakePeer:
         self.unchoke_at = time.monotonic() + delay
         return True
 
-    # Frames whatever has arrived. Only requests matter; the client's
-    # bitfield, unchoke, interested and have messages are read and ignored.
+    # Frames whatever has arrived. Only requests and cancels matter; the
+    # client's bitfield, unchoke, interested and have messages are ignored.
     def handle_input(self):
         if not self.handshaken:
             if len(self.inbuf) < 68:
@@ -202,6 +205,11 @@ class FakePeer:
                     self.on_request(*struct.unpack(">III", msg[1:]))
                 else:
                     self.protocol_errors += 1
+            elif msg and msg[0] == CANCEL:
+                if length == 13:
+                    self.on_cancel(*struct.unpack(">III", msg[1:]))
+                else:
+                    self.protocol_errors += 1
 
         # Both react to the first batch of requests as a whole, so none of
         # them is ever answered.
@@ -218,6 +226,11 @@ class FakePeer:
             self.protocol_errors += 1
             return
 
+        key = (index, begin, length)
+        if key in self.asked:
+            self.repeats += 1
+        self.asked.add(key)
+
         answer = (self.behaviour in ("Good", "BadData")
                   or (self.behaviour == "Forgetful" and self.requests > PIPELINE_DEPTH))
         if answer:
@@ -226,17 +239,23 @@ class FakePeer:
                                    + self.data[off:off + length])
             self.served += 1
 
+    # a cancel must name a block this peer was actually asked for
+    def on_cancel(self, index, begin, length):
+        self.cancels += 1
+        if (index, begin, length) not in self.asked:
+            self.protocol_errors += 1
+
 
 # --- scenarios ----------------------------------------------------------------
 
-# Choke and disconnect limits sit far below the client's 15s request timeout,
-# so passing means the requests were handed back without waiting for it.
+# Choke, disconnect and silent limits sit far below the client's 15s request
+# timeout, so passing means the requests were handed back without waiting for it.
 SCENARIOS = [
     ("baseline",   ["Good"],              5, "one honest seeder, for reference"),
     ("choke",      ["Good", "Choker"],    5, "a choke should hand that peer's requests to another peer at once"),
     ("disconnect", ["Good", "Quitter"],   5, "a disconnect should hand that peer's requests to another peer at once"),
     ("timeout",    ["Forgetful"],        30, "timed-out requests should free the peer's pipeline slots"),
-    ("silent",     ["Good", "Silent"],   30, "a peer that never answers costs one request timeout (until endgame mode)"),
+    ("silent",     ["Good", "Silent"],    5, "endgame mode should re-request a silent peer's blocks from another peer"),
     ("bad-data",   ["Good", "BadData"],  30, "a peer sending corrupt blocks shouldn't keep being given the same pieces"),
 ]
 
@@ -310,12 +329,24 @@ def run_scenario(name, behaviours, limit, shows, client, torrent_path, work, dat
 
     for p in peers:
         print(f"      peer {p.host}:{p.port:<5} {p.behaviour:<9} {p.requests:>6} requests, "
-              f"{p.served:>6} answered, {p.link}")
+              f"{p.served:>6} answered, {p.cancels:>4} cancelled, {p.link}")
         if p.conn:
             p.conn.close()
         if p.listener:
             p.listener.close()
     check(sum(p.protocol_errors for p in peers) == 0, f"{name}: no malformed messages or requests")
+
+    # endgame: the silent peer's blocks were re-requested elsewhere, so the
+    # client should have cancelled them there. Not an exact count: the last
+    # cancel can be dropped unsent when the client drops seeders on completion
+    if finished_after is not None:
+        for p in peers:
+            if p.behaviour == "Silent":
+                check(p.cancels > 0, f"{name}: silent peer's requests were cancelled")
+    # a block is only asked for again after a hash failure or a timeout, so
+    # without those, never twice from the same peer
+    if not {"BadData", "Forgetful"} & set(behaviours):
+        check(sum(p.repeats for p in peers) == 0, f"{name}: no block requested twice from one peer")
 
 
 # --- seeding scenarios --------------------------------------------------------
