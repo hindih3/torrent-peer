@@ -75,15 +75,16 @@ public:
     void rechoke(bool seeding);
     void optimistic_unchoke();
 
-    void send_keep_alive(uint32_t peer_id);
-    void send_interested(uint32_t peer_id);
-    void send_unchoke(uint32_t peer_id);
-    void send_choke(uint32_t peer_id);
-    void send_request(uint32_t peer_id, const BlockRequest& req);
-    void send_bitfield(uint32_t peer_id, const Bitfield& our_have);
+    void send_keep_alive(uint32_t peer_id);                         // -
+    void send_choke(uint32_t peer_id);                              // 0
+    void send_unchoke(uint32_t peer_id);                            // 1
+    void send_interested(uint32_t peer_id);                         // 2
+    void send_bitfield(uint32_t peer_id, const Bitfield& our_have); // 5
+    void send_request(uint32_t peer_id, const BlockRequest& req);   // 6
     void send_piece(uint32_t peer_id, uint32_t index, uint32_t begin,
-                    const std::vector<uint8_t>& data);
-    void send_cancel(uint32_t peer_id, const BlockRequest& req);
+                    const std::vector<uint8_t>& data);              // 7
+    void send_cancel(uint32_t peer_id, const BlockRequest& req);    // 8
+
     void broadcast_have(uint32_t index);
 
     // drop every connection from 'host' and refuse it from now on, inbound
