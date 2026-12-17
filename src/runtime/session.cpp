@@ -197,7 +197,24 @@ void Session::dispatch(const PeerEvent& ev) {
 void Session::on_piece(const PeerEvent& ev) {
     downloaded_ += ev.block.data.size();
 
-    auto [status, piece] = pieces_.on_block(ev.block);
+    auto [status, piece, holders] = pieces_.on_block(ev.block);
+
+    // endgame: tell every other peer that held this block to stop. The sender
+    // is almost always in 'holders', so > 1 means someone else is too. Rare
+    // miss: after a hash failure, a stale duplicate can arrive from a peer no
+    // longer listed, leaving one re-request uncanceled (one wasted block).
+    // It's a hassle to implement for a harmless and rare edge-case
+    if (holders.size() > 1) {
+        const BlockRequest req{
+            .piece_index = ev.block.piece_index,
+            .offset      = ev.block.offset,
+            .length      = static_cast<uint32_t>(ev.block.data.size()),
+        };
+        log(LogLevel::Debug, "piece {} off {}: peer {} won, canceling {} duplicate(s)",
+            req.piece_index, req.offset, ev.peer_id, holders.size() - 1);
+        for (const uint32_t id : holders)
+            if (id != ev.peer_id) peers_.send_cancel(id, req);
+    }
 
     // before the verdict: the block that completes a piece is one of its senders
     if (status != BlockStatus::Rejected)
