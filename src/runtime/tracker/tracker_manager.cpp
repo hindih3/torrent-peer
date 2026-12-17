@@ -62,24 +62,40 @@ namespace {
     }
 
     TrackerAddress parse_tracker_url(const std::string& url) {
-        const std::string prefix = "udp://";
-        if (url.substr(0, prefix.size()) != prefix)
-            throw std::runtime_error("Only UDP trackers supported: " + url);
 
-        std::string rest = url.substr(prefix.size());
+        const size_t sep = url.find("://");
+        if (sep == std::string::npos) throw std::runtime_error("no scheme");
+        const std::string scheme = url.substr(0, sep);
+        std::string rest = url.substr(sep + 3);
 
-        size_t slash_pos = rest.find('/');
-        if (slash_pos != std::string::npos)
-            rest = rest.substr(0, slash_pos);
+        TrackerScheme kind;
+        if      (scheme == "udp")   kind = TrackerScheme::Udp;
+        else if (scheme == "http")  kind = TrackerScheme::Http;
+        else if (scheme == "https") kind = TrackerScheme::Https;
+        else if (scheme == "wss")   kind = TrackerScheme::Wss;
+        else throw std::runtime_error("unknown tracker scheme: " + url);
 
-        size_t colon = rest.rfind(':');
-        if (colon == std::string::npos)
+        const size_t slash_pos = rest.find('/');
+        const std::string path = slash_pos == std::string::npos ? "/" : rest.substr(slash_pos);
+        const std::string authority = rest.substr(0, slash_pos);
+
+        const size_t colon = authority.rfind(':');
+        std::string host = authority;
+        std::string port;
+        if (colon != std::string::npos) {
+            host = authority.substr(0, colon);
+            port = authority.substr(colon + 1);
+        } else if (kind == TrackerScheme::Http) {
+            port = "80";
+        } else {
             throw std::runtime_error("No port in tracker URL: " + url);
+        }
 
         return {
-            TrackerScheme::Udp,
-            rest.substr(0, colon),
-            rest.substr(colon + 1)
+            .scheme = kind,
+            .path   = path,
+            .host   = host,
+            .port   = port
         };
     }
 
@@ -121,6 +137,9 @@ TrackerManager::TrackerManager(const TorrentFile& torrent,
             try {
                 TrackerSession tracker;
                 tracker.address = parse_tracker_url(url);
+                if (tracker.address.scheme != TrackerScheme::Udp)
+                    throw std::runtime_error("only UDP trackers supported for now");
+
                 tracker.key = key_;
                 log(LogLevel::Debug, "added tracker {}:{}",
                     tracker.address.host, tracker.address.port);
