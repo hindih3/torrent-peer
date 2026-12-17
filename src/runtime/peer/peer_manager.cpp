@@ -274,6 +274,217 @@ std::vector<PeerEvent> PeerManager::handle_events(const std::span<pollfd> pfds) 
     return events;
 }
 
+void PeerManager::add_peers(std::vector<Peer> peers) {
+    outbound_.add(std::move(peers));
+    outbound_.refill(free_slots());
+}
+
+// Unchoke the kRegularSlots interested peers with the best rate this round,
+// choke everyone else, then start a new round. While leeching, the rate is how
+// fast a peer sends. While seeding, it's how fast they receive from us
+void PeerManager::rechoke(const bool seeding) {
+    const auto rate = [seeding](const PeerConnection* c) {
+        return seeding ? c->round_up : c->round_down;
+    };
+
+    std::vector<PeerConnection*> interested;
+    interested.reserve(conns_.size());
+    for (auto& c : conns_ | std::views::values)
+        if (c.peer_interested) interested.push_back(&c);
+
+    // only the winners need to be in order; clamp so 'middle' never passes end()
+    const size_t winners = std::min(kRegularSlots, interested.size());
+    std::ranges::partial_sort(interested, interested.begin() + winners,
+                              std::ranges::greater{}, rate);
+    const auto top = std::span(interested).first(winners);
+
+    for (size_t i = 0; i < top.size(); ++i)
+        log(LogLevel::Trace, "rechoke: rank {} peer {} ({} bytes this round)",
+            i + 1, top[i]->id, rate(top[i]));
+
+    for (auto& c : conns_ | std::views::values) {
+        const bool unchoke = c.id == optimistic_
+                  || std::ranges::find(top, &c) != top.end();
+        if (unchoke && c.am_choking)
+            send_unchoke(c.id);
+        else if (!unchoke && !c.am_choking)
+            send_choke(c.id);
+
+        c.round_down = 0;
+        c.round_up   = 0;
+    }
+    log(LogLevel::Debug, "rechoke ({}): {} interested, top {} by {}",
+    seeding ? "seeding" : "leeching", interested.size(), winners,
+    seeding ? "upload" : "download");
+}
+
+// give one random choked, interested peer a slot until the next pick
+void PeerManager::optimistic_unchoke() {
+    std::vector<uint32_t> candidates;
+    for (const auto& c : conns_ | std::views::values)
+        if (c.peer_interested && c.am_choking) candidates.push_back(c.id);
+    if (candidates.empty()) return;   // keep the current one
+
+    std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
+    optimistic_ = candidates[dist(rng_)];
+    send_unchoke(*optimistic_);
+
+    log(LogLevel::Debug, "optimistic unchoke: peer {} (from {} candidate(s))",
+    *optimistic_, candidates.size());
+}
+
+void PeerManager::send_keep_alive(uint32_t peer_id) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;
+
+    // Keep-alive is just a 4-byte zero
+    // length prefix; it has no message ID.
+    enqueue(it->second, std::vector<uint8_t>(4, 0));
+}
+
+void PeerManager::send_choke(uint32_t peer_id) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;
+    it->second.am_choking = true;
+    enqueue(it->second, build_message(MsgChoke));
+    const size_t dropped = remove_queued_pieces(it->second, [](uint32_t, uint32_t, uint32_t) { return true; });
+    log(LogLevel::Trace, "peer {} -> choke ({} queued piece(s) dropped)", peer_id, dropped);
+}
+
+void PeerManager::send_unchoke(uint32_t peer_id) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;
+    it->second.am_choking = false;
+    log(LogLevel::Trace, "peer {} -> unchoke", peer_id);
+    send_to(peer_id, build_message(MsgUnchoke));
+}
+
+void PeerManager::send_interested(uint32_t peer_id) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;
+    it->second.am_interested = true;
+    enqueue(it->second, build_message(MsgInterested));
+}
+
+void PeerManager::send_bitfield(uint32_t peer_id, const Bitfield& our_have) {
+    log(LogLevel::Trace, "peer {} -> bitfield ({} bytes)", peer_id, our_have.bytes().size());
+    send_to(peer_id, build_message(MsgBitfield, our_have.bytes()));
+}
+
+void PeerManager::send_request(uint32_t peer_id, const BlockRequest& req) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;
+    it->second.pending.push_back({.req = req, .sent_at = std::chrono::steady_clock::now()});
+    log(LogLevel::Trace, "peer {} -> request piece {} off {} len {}",
+        peer_id, req.piece_index, req.offset, req.length);
+    send_to(peer_id, build_block_msg(MsgRequest, req));
+}
+
+void PeerManager::send_piece(uint32_t peer_id, uint32_t index,
+                             uint32_t begin, const std::vector<uint8_t>& data) {
+    std::vector<uint8_t> payload(8 + data.size());
+    uint32_t i = htonl(index), b = htonl(begin);
+    std::memcpy(payload.data(),     &i, 4);
+    std::memcpy(payload.data() + 4, &b, 4);
+    std::memcpy(payload.data() + 8, data.data(), data.size());
+    log(LogLevel::Trace, "peer {} -> piece {} off {} ({} bytes)",
+        peer_id, index, begin, data.size());
+    send_to(peer_id, build_message(MsgPiece, payload));
+}
+
+void PeerManager::send_cancel(uint32_t peer_id, const BlockRequest& req) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return;                 // peer gone; nothing to cancel
+
+    auto& pending = it->second.pending;
+    const auto match = std::ranges::find_if(pending, [&](const PendingRequest& p) {
+        return p.req.piece_index == req.piece_index && p.req.offset == req.offset
+            && p.req.length == req.length;
+    });
+    if (match == pending.end()) return;             // already answered or timed out
+    pending.erase(match);
+
+    log(LogLevel::Trace, "peer {} -> cancel piece {} off {} len {}",
+        peer_id, req.piece_index, req.offset, req.length);
+    send_to(peer_id, build_block_msg(MsgCancel, req));
+}
+
+void PeerManager::broadcast_have(uint32_t index) {
+    std::vector<uint8_t> payload(4);
+    uint32_t idx = htonl(index);
+    std::memcpy(payload.data(), &idx, 4);
+    auto msg = build_message(MsgHave, payload);
+
+    for (auto &c: conns_ | std::views::values)
+        enqueue(c, msg);   // copy: every peer needs its own
+}
+
+std::vector<PeerEvent> PeerManager::ban(const std::string& host) {
+    if (!banned_.insert(host).second) return {};    // already banned
+
+    std::vector<uint32_t> ids;
+    for (const auto& [id, c] : conns_)
+        if (c.peer.host == host) ids.push_back(id);
+
+    std::vector<PeerEvent> events;
+    for (uint32_t id : ids)
+        drop(id, events);
+    log(LogLevel::Debug, "banned {}: dropped {} connection(s)", host, ids.size());
+    return events;
+}
+
+std::vector<PeerEvent> PeerManager::on_download_complete() {
+    set_seeding();
+    std::vector<uint32_t> ids;
+    for (const auto &c: conns_ | std::views::values)
+        if (c.has_pieces.full()) ids.push_back(c.id);
+    std::vector<PeerEvent> events;
+    for (uint32_t id : ids)
+        drop(id, events);
+    log(LogLevel::Debug, "dropped {} seeder(s)", ids.size());
+    return events;
+}
+
+bool PeerManager::can_queue(uint32_t peer_id) const {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end()) return false;   // dropped or banned earlier in this batch
+    return it->second.queued_bytes < kMaxQueuedBytes;
+}
+
+// slots left under max_peers_, counting connected peers and both handshake queues
+size_t PeerManager::free_slots() const {
+    const size_t used = conns_.size() + inbound_.size() + outbound_.size();
+    return used < max_peers_ ? max_peers_ - used : 0;
+}
+
+uint32_t PeerManager::promote(UniqueFd sock, const Peer& peer, std::vector<PeerEvent>& out) {
+    PeerConnection c;
+    c.id         = next_id_++;
+    c.sock       = std::move(sock);
+    c.peer       = peer;
+    c.has_pieces = Bitfield(piece_count_);
+
+    auto now = std::chrono::steady_clock::now();
+    c.last_sent     = now;
+    c.last_received = now;
+
+    const uint32_t id = c.id;
+    conns_.emplace(id, std::move(c));
+    out.push_back({.type = PeerEvent::Joined, .peer_id = id, .block = {}, .req = {}});
+    return id;
+}
+
+void PeerManager::send_to(uint32_t peer_id, std::vector<uint8_t> msg) {
+    auto it = conns_.find(peer_id);
+    if (it != conns_.end())
+        enqueue(it->second, std::move(msg));
+}
+
+void PeerManager::enqueue(PeerConnection& c, std::vector<uint8_t> msg) {
+    c.queued_bytes += msg.size();
+    c.write_buffer.push_back(std::move(msg));
+}
+
 void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& msg,
                                  std::vector<PeerEvent>& out) {
     auto it = conns_.find(peer_id);
@@ -440,157 +651,6 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
     }
 }
 
-// Unchoke the kRegularSlots interested peers with the best rate this round,
-// choke everyone else, then start a new round. While leeching, the rate is how
-// fast a peer sends. While seeding, it's how fast they receive from us
-void PeerManager::rechoke(const bool seeding) {
-    const auto rate = [seeding](const PeerConnection* c) {
-        return seeding ? c->round_up : c->round_down;
-    };
-
-    std::vector<PeerConnection*> interested;
-    interested.reserve(conns_.size());
-    for (auto& c : conns_ | std::views::values)
-        if (c.peer_interested) interested.push_back(&c);
-
-    // only the winners need to be in order; clamp so 'middle' never passes end()
-    const size_t winners = std::min(kRegularSlots, interested.size());
-    std::ranges::partial_sort(interested, interested.begin() + winners,
-                              std::ranges::greater{}, rate);
-    const auto top = std::span(interested).first(winners);
-
-    for (size_t i = 0; i < top.size(); ++i)
-        log(LogLevel::Trace, "rechoke: rank {} peer {} ({} bytes this round)",
-            i + 1, top[i]->id, rate(top[i]));
-
-    for (auto& c : conns_ | std::views::values) {
-        const bool unchoke = c.id == optimistic_
-                  || std::ranges::find(top, &c) != top.end();
-        if (unchoke && c.am_choking)
-            send_unchoke(c.id);
-        else if (!unchoke && !c.am_choking)
-            send_choke(c.id);
-
-        c.round_down = 0;
-        c.round_up   = 0;
-    }
-    log(LogLevel::Debug, "rechoke ({}): {} interested, top {} by {}",
-    seeding ? "seeding" : "leeching", interested.size(), winners,
-    seeding ? "upload" : "download");
-}
-
-// give one random choked, interested peer a slot until the next pick
-void PeerManager::optimistic_unchoke() {
-    std::vector<uint32_t> candidates;
-    for (const auto& c : conns_ | std::views::values)
-        if (c.peer_interested && c.am_choking) candidates.push_back(c.id);
-    if (candidates.empty()) return;   // keep the current one
-
-    std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
-    optimistic_ = candidates[dist(rng_)];
-    send_unchoke(*optimistic_);
-
-    log(LogLevel::Debug, "optimistic unchoke: peer {} (from {} candidate(s))",
-    *optimistic_, candidates.size());
-}
-
-void PeerManager::send_keep_alive(uint32_t peer_id) {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return;
-
-    // Keep-alive is just a 4-byte zero
-    // length prefix; it has no message ID.
-    enqueue(it->second, std::vector<uint8_t>(4, 0));
-}
-
-void PeerManager::send_interested(uint32_t peer_id) {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return;
-    it->second.am_interested = true;
-    enqueue(it->second, build_message(MsgInterested));
-}
-
-void PeerManager::send_choke(uint32_t peer_id) {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return;
-    it->second.am_choking = true;
-    enqueue(it->second, build_message(MsgChoke));
-    const size_t dropped = remove_queued_pieces(it->second, [](uint32_t, uint32_t, uint32_t) { return true; });
-    log(LogLevel::Trace, "peer {} -> choke ({} queued piece(s) dropped)", peer_id, dropped);
-}
-
-void PeerManager::send_to(uint32_t peer_id, std::vector<uint8_t> msg) {
-    auto it = conns_.find(peer_id);
-    if (it != conns_.end())
-        enqueue(it->second, std::move(msg));
-}
-
-void PeerManager::send_bitfield(uint32_t peer_id, const Bitfield& our_have) {
-    log(LogLevel::Trace, "peer {} -> bitfield ({} bytes)", peer_id, our_have.bytes().size());
-    send_to(peer_id, build_message(MsgBitfield, our_have.bytes()));
-}
-
-void PeerManager::send_piece(uint32_t peer_id, uint32_t index,
-                             uint32_t begin, const std::vector<uint8_t>& data) {
-    std::vector<uint8_t> payload(8 + data.size());
-    uint32_t i = htonl(index), b = htonl(begin);
-    std::memcpy(payload.data(),     &i, 4);
-    std::memcpy(payload.data() + 4, &b, 4);
-    std::memcpy(payload.data() + 8, data.data(), data.size());
-    log(LogLevel::Trace, "peer {} -> piece {} off {} ({} bytes)",
-        peer_id, index, begin, data.size());
-    send_to(peer_id, build_message(MsgPiece, payload));
-}
-
-void PeerManager::send_cancel(uint32_t peer_id, const BlockRequest& req) {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return;                 // peer gone; nothing to cancel
-
-    auto& pending = it->second.pending;
-    const auto match = std::ranges::find_if(pending, [&](const PendingRequest& p) {
-        return p.req.piece_index == req.piece_index && p.req.offset == req.offset
-            && p.req.length == req.length;
-    });
-    if (match == pending.end()) return;             // already answered or timed out
-    pending.erase(match);
-
-    log(LogLevel::Trace, "peer {} -> cancel piece {} off {} len {}",
-        peer_id, req.piece_index, req.offset, req.length);
-    send_to(peer_id, build_block_msg(MsgCancel, req));
-}
-
-void PeerManager::send_unchoke(uint32_t peer_id) {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return;
-    it->second.am_choking = false;
-    log(LogLevel::Trace, "peer {} -> unchoke", peer_id);
-    send_to(peer_id, build_message(MsgUnchoke));
-}
-
-void PeerManager::send_request(uint32_t peer_id, const BlockRequest& req) {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return;
-    it->second.pending.push_back({.req = req, .sent_at = std::chrono::steady_clock::now()});
-    log(LogLevel::Trace, "peer {} -> request piece {} off {} len {}",
-        peer_id, req.piece_index, req.offset, req.length);
-    send_to(peer_id, build_block_msg(MsgRequest, req));
-}
-
-void PeerManager::broadcast_have(uint32_t index) {
-    std::vector<uint8_t> payload(4);
-    uint32_t idx = htonl(index);
-    std::memcpy(payload.data(), &idx, 4);
-    auto msg = build_message(MsgHave, payload);
-
-    for (auto &c: conns_ | std::views::values)
-        enqueue(c, msg);   // copy: every peer needs its own
-}
-
-void PeerManager::enqueue(PeerConnection& c, std::vector<uint8_t> msg) {
-    c.queued_bytes += msg.size();
-    c.write_buffer.push_back(std::move(msg));
-}
-
 void PeerManager::apply_availability(const Bitfield& bf, int delta) {
     for (uint32_t i = 0; i < piece_frequency_.size(); ++i)
         if (bf.get(i)) piece_frequency_[i] += delta;
@@ -624,64 +684,4 @@ void PeerManager::drop(uint32_t id, std::vector<PeerEvent>& out) {
         .released = requests_of(it->second.pending)
     });
     conns_.erase(it);
-}
-
-std::vector<PeerEvent> PeerManager::ban(const std::string& host) {
-    if (!banned_.insert(host).second) return {};    // already banned
-
-    std::vector<uint32_t> ids;
-    for (const auto& [id, c] : conns_)
-        if (c.peer.host == host) ids.push_back(id);
-
-    std::vector<PeerEvent> events;
-    for (uint32_t id : ids)
-        drop(id, events);
-    log(LogLevel::Debug, "banned {}: dropped {} connection(s)", host, ids.size());
-    return events;
-}
-
-std::vector<PeerEvent> PeerManager::on_download_complete() {
-    set_seeding();
-    std::vector<uint32_t> ids;
-    for (const auto &c: conns_ | std::views::values)
-        if (c.has_pieces.full()) ids.push_back(c.id);
-    std::vector<PeerEvent> events;
-    for (uint32_t id : ids)
-        drop(id, events);
-    log(LogLevel::Debug, "dropped {} seeder(s)", ids.size());
-    return events;
-}
-
-bool PeerManager::can_queue(uint32_t peer_id) const {
-    auto it = conns_.find(peer_id);
-    if (it == conns_.end()) return false;   // dropped or banned earlier in this batch
-    return it->second.queued_bytes < kMaxQueuedBytes;
-}
-
-void PeerManager::add_peers(std::vector<Peer> peers) {
-    outbound_.add(std::move(peers));
-    outbound_.refill(free_slots());
-}
-
-// slots left under max_peers_, counting connected peers and both handshake queues
-size_t PeerManager::free_slots() const {
-    const size_t used = conns_.size() + inbound_.size() + outbound_.size();
-    return used < max_peers_ ? max_peers_ - used : 0;
-}
-
-uint32_t PeerManager::promote(UniqueFd sock, const Peer& peer, std::vector<PeerEvent>& out) {
-    PeerConnection c;
-    c.id         = next_id_++;
-    c.sock       = std::move(sock);
-    c.peer       = peer;
-    c.has_pieces = Bitfield(piece_count_);
-
-    auto now = std::chrono::steady_clock::now();
-    c.last_sent     = now;
-    c.last_received = now;
-
-    const uint32_t id = c.id;
-    conns_.emplace(id, std::move(c));
-    out.push_back({.type = PeerEvent::Joined, .peer_id = id, .block = {}, .req = {}});
-    return id;
 }
