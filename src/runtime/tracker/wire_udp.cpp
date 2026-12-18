@@ -3,7 +3,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <endian.h>
-#include <arpa/inet.h>
 
 #include "tracker_manager.hpp"
 #include "core/log.hpp"
