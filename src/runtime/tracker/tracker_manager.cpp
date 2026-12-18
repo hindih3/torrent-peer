@@ -50,6 +50,8 @@ namespace {
             port = authority.substr(colon + 1);
         } else if (kind == TrackerScheme::Http) {
             port = "80";
+        } else if (kind == TrackerScheme::Https) {
+            port = "443";
         } else {
             throw std::runtime_error("No port in tracker URL: " + url);
         }
