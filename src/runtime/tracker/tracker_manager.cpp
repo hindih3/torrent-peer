@@ -12,8 +12,9 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 
+#include "wire_http.hpp"
+#include "wire_udp.hpp"
 #include "core/log.hpp"
-#include "metainfo/parser.hpp"
 
 namespace {
     constexpr auto kResolvingDeadline = std::chrono::milliseconds(50);
@@ -21,142 +22,6 @@ namespace {
 
     std::chrono::seconds response_timeout(const TrackerSession& t) {
         return std::chrono::seconds(15 << t.retries);   // BEP 15: 15 * 2^n
-    }
-
-    uint32_t read_be32(const uint8_t* p) {
-        uint32_t v;
-        std::memcpy(&v, p, 4);
-        return ntohl(v);
-    }
-
-
-    std::string percent_encode(std::span<const uint8_t> bytes) {
-        const char hex[] = "0123456789ABCDEF";
-
-        std::string encoded;
-        encoded.reserve(bytes.size() * 3);
-
-        for (uint8_t byte : bytes) {
-            if ((byte >= 'A' && byte <= 'Z') ||
-                (byte >= 'a' && byte <= 'z') ||
-                (byte >= '0' && byte <= '9') ||
-                byte == '-' || byte == '.' ||
-                byte == '_' || byte == '~') {
-                encoded += static_cast<char>(byte);
-                } else {
-                    encoded += '%';
-                    encoded += hex[byte >> 4];
-                    encoded += hex[byte & 0x0F];
-                }
-        }
-
-        return encoded;
-    }
-
-    // BEP 23 compact peers: 4-byte IPv4 + 2-byte port per peer, both big-endian
-    void append_compact_peers(const uint8_t* p, size_t n, std::vector<Peer>& out) {
-        for (size_t off = 0; off + 6 <= n; off += 6) {
-            uint16_t port;
-            std::memcpy(&port, p + off + 4, 2);
-            port = ntohs(port);
-            if (port == 0) continue;                     // garbage entry
-
-            char ip[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, p + off, ip, sizeof ip);
-            out.push_back({ip, std::to_string(port)});
-        }
-    }
-
-    // pure function that only extracts meaning. Doesn't alter sockets or state
-    AnnounceReply parse_announce_reply(const uint8_t* buf, size_t n, uint32_t expect_txn) {
-        AnnounceReply r;
-        if (n < 8) return r;
-
-        const uint32_t action = read_be32(buf);
-        const uint32_t txn    = read_be32(buf + 4);
-        if (txn != expect_txn) return r;                 // txn_id mismatch
-
-        if (action == 3) {                               // tracker-reported error
-            r.kind = AnnounceReply::Error;
-            r.error.assign(reinterpret_cast<const char*>(buf + 8), n - 8);
-            return r;
-        }
-        if (action != 1 || n < 20) return r;             // not an announce reply
-
-        r.kind     = AnnounceReply::Ok;
-        r.interval = read_be32(buf + 8);
-        r.leechers = read_be32(buf + 12);
-        r.seeders  = read_be32(buf + 16);
-
-        append_compact_peers(buf + 20, n - 20, r.peers);
-        return r;
-    }
-
-    // HTTP/1.x response (status line, headers, bencoded body) -> AnnounceReply
-    AnnounceReply parse_http_announce(const std::string& response) {
-        AnnounceReply r;
-        r.kind = AnnounceReply::Error;
-
-        // status line: "HTTP/1.x 200 OK"
-        const std::string status_line = response.substr(0, response.find("\r\n"));
-        const size_t sp = status_line.find(' ');
-        if (!status_line.starts_with("HTTP/1.") || sp == std::string::npos) {
-            r.error = "not an HTTP response";
-            return r;
-        }
-        const std::string status = status_line.substr(sp + 1, 3);
-        if (status != "200") {
-            r.error = "HTTP " + status;
-            return r;
-        }
-
-        const size_t header_end = response.find("\r\n\r\n");
-        if (header_end == std::string::npos) {
-            r.error = "truncated HTTP response";
-            return r;
-        }
-        const std::string body = response.substr(header_end + 4);   // named: the parser keeps a reference
-
-        try {
-            BencodeParser parser(body);
-            const BencodeValue root = parser.parse();
-            if (!root.is_dict()) {
-                r.error = "response is not a dictionary";
-                return r;
-            }
-            const auto& dict = root.get_dict();
-
-            auto field = [&dict](const char* key) -> const BencodeValue* {
-                const auto it = dict.find(key);
-                return it == dict.end() ? nullptr : &it->second;
-            };
-            // missing, wrong type or out of range -> 0 (interval 0 means default later)
-            auto to_u32 = [](const BencodeValue* v) -> uint32_t {
-                if (!v || !v->is_int()) return 0;
-                return static_cast<uint32_t>(std::clamp<int64_t>(v->get_int(), 0, UINT32_MAX));
-            };
-
-            if (const BencodeValue* f = field("failure reason")) {
-                r.error = f->is_string() ? f->get_string() : "unspecified failure";
-                return r;
-            }
-
-            r.kind     = AnnounceReply::Ok;
-            r.interval = to_u32(field("interval"));
-            r.seeders  = to_u32(field("complete"));
-            r.leechers = to_u32(field("incomplete"));
-
-            // a list of dicts here means the tracker ignored compact=1: treat as no peers
-            if (const BencodeValue* p = field("peers"); p && p->is_string()) {
-                const std::string& s = p->get_string();
-                append_compact_peers(reinterpret_cast<const uint8_t*>(s.data()), s.size(), r.peers);
-            }
-        } catch (const std::exception& e) {
-            r = {};
-            r.kind  = AnnounceReply::Error;
-            r.error = std::string("bad bencode: ") + e.what();
-        }
-        return r;
     }
 
     TrackerAddress parse_tracker_url(const std::string& url) {
@@ -211,94 +76,6 @@ namespace {
         freeaddrinfo(res);
         return addr;
     }
-    
-    std::vector<uint8_t> build_announce_request(
-    const TrackerSession& t, TrackerEvent e, const std::string& peer_id,
-    const std::array<uint8_t,20>& info_hash, const uint16_t port, const AnnounceParams& p) {
-
-        if (peer_id.size() != 20)
-            throw std::runtime_error("peer_id must be exactly 20 bytes");
-
-        log(LogLevel::Trace,
-            "building announce request for {}:{} (txn={:#010x}, event={}, port={}, "
-            "downloaded={}, left={}, uploaded={})",
-            t.address.host, t.address.port, t.transaction_id,
-            static_cast<uint32_t>(e), port, p.downloaded, p.left, p.uploaded);
-
-        std::vector<uint8_t> packet(98);
-        uint64_t conn_id_be = htobe64(t.connection_id);
-        uint32_t action_be  = htonl(1);
-        uint32_t txn_be     = htonl(t.transaction_id);
-        uint64_t down_be    = htobe64(p.downloaded);
-        uint64_t left_be    = htobe64(p.left);
-        uint64_t up_be      = htobe64(p.uploaded);
-        uint32_t event_be   = htonl(e);
-        uint32_t ip         = 0;           // default IP
-        uint32_t key        = htonl(t.key);
-        int32_t  num_want   = htonl(-1);   // request default num of peers
-        uint16_t port_be    = htons(port);
-
-        memcpy(packet.data(),      &conn_id_be, 8);
-        memcpy(packet.data() + 8,  &action_be,  4);
-        memcpy(packet.data() + 12, &txn_be,     4);
-        memcpy(packet.data() + 16, info_hash.data(), 20);
-        memcpy(packet.data() + 36, peer_id.data(),   20);
-        memcpy(packet.data() + 56, &down_be,    8);
-        memcpy(packet.data() + 64, &left_be,    8);
-        memcpy(packet.data() + 72, &up_be,      8);
-        memcpy(packet.data() + 80, &event_be,   4);
-        memcpy(packet.data() + 84, &ip,         4);
-        memcpy(packet.data() + 88, &key,        4);
-        memcpy(packet.data() + 92, &num_want,   4);
-        memcpy(packet.data() + 96, &port_be,    2);
-        return packet;
-    }
-
-    // BEP 3 announce over HTTP: every field rides in the query string. HTTP/1.0
-    // so the server closes the connection after replying, and EOF means done
-    std::string build_http_announce(
-    const TrackerSession& t, const TrackerEvent e, const std::string& peer_id,
-    const std::array<uint8_t, 20>& info_hash, const uint16_t port, const AnnounceParams& p) {
-
-        if (peer_id.size() != 20)
-            throw std::runtime_error("peer_id must be exactly 20 bytes");
-
-        const char* event = nullptr;                 // EventNone: parameter left out
-        switch (e) {
-            case EventStarted:   event = "started";   break;
-            case EventCompleted: event = "completed"; break;
-            case EventStopped:   event = "stopped";   break;
-            case EventNone:                           break;
-        }
-
-        const std::span<const uint8_t> id_bytes(
-            reinterpret_cast<const uint8_t*>(peer_id.data()), peer_id.size());
-
-        // the path may already carry a query (private tracker passkey)
-        std::string target = t.address.path;
-        target += target.find('?') == std::string::npos ? '?' : '&';
-        target += "info_hash="   + percent_encode(info_hash);
-        target += "&peer_id="    + percent_encode(id_bytes);
-        target += "&port="       + std::to_string(port);
-        target += "&uploaded="   + std::to_string(p.uploaded);
-        target += "&downloaded=" + std::to_string(p.downloaded);
-        target += "&left="       + std::to_string(p.left);
-        target += "&compact=1";
-        target += "&key="        + std::to_string(t.key);
-        if (event) target += std::string("&event=") + event;
-
-        log(LogLevel::Trace,
-            "building HTTP announce for {}:{} (event={}, port={}, "
-            "downloaded={}, left={}, uploaded={})",
-            t.address.host, t.address.port, event ? event : "none",
-            port, p.downloaded, p.left, p.uploaded);
-
-        std::string request = "GET " + target + " HTTP/1.0\r\n";
-        request += "Host: " + t.address.host + ":" + t.address.port + "\r\n";
-        request += "\r\n";
-        return request;
-    }
-
 
     UniqueFd create_udp_ipv4_socket() {
         UniqueFd sock(::socket(AF_INET, SOCK_DGRAM, 0));
@@ -313,8 +90,6 @@ namespace {
             throw std::runtime_error(std::string("socket: ") + strerror(errno));
         return sock;
     }
-
-    
 }
 
 TrackerManager::TrackerManager(const TorrentFile& torrent,
@@ -425,22 +200,6 @@ std::chrono::milliseconds TrackerManager::until_next_action() const {
     return ceil<milliseconds>(soonest - now);
 }
 
-std::vector<uint8_t> TrackerManager::build_connect_request(const uint32_t transaction_id) {
-    log(LogLevel::Trace, "building connect request (txn={:#010x})", transaction_id);
-
-    std::vector<uint8_t> packet(16);
-
-    uint64_t protocol_id = htobe64(kBitTorrentProtocol);
-    uint32_t action      = htonl(0);
-    uint32_t txn_id      = htonl(transaction_id);
-
-    memcpy(packet.data(),      &protocol_id, 8);
-    memcpy(packet.data() + 8,  &action,      4);
-    memcpy(packet.data() + 12, &txn_id,      4);
-
-    return packet;
-}
-
 uint32_t TrackerManager::next_random() {
     static std::random_device rd;
     std::uniform_int_distribution<uint32_t> dist;
@@ -542,7 +301,7 @@ bool TrackerManager::finish_http_connect(TrackerSession& t, const AnnounceParams
 
     const TrackerEvent event = pending_event(t);
     t.in_flight = event;
-    const std::string request = build_http_announce(t, event, peer_id_, torrent_.info_hash,
+    const std::string request = http::build_announce(t, event, peer_id_, torrent_.info_hash,
                                                     listen_port_, stats);
 
     // a few hundred bytes into a fresh send buffer: all of it goes, or it's a failure
@@ -584,7 +343,7 @@ bool TrackerManager::recv_http_response(TrackerSession& t, std::vector<Peer>& ou
     }
 
     t.sock.reset();                       // EOF stays readable forever: close before poll() sees it
-    AnnounceReply r = parse_http_announce(t.response);
+    AnnounceReply r = http::parse_announce(t.response);
     t.response.clear();
     return handle_announce_reply(t, std::move(r), out);
 }
@@ -592,7 +351,7 @@ bool TrackerManager::recv_http_response(TrackerSession& t, std::vector<Peer>& ou
 // Requires t.sock to be open.
 void TrackerManager::send_connect_request(TrackerSession& t) {
     t.transaction_id = next_random();
-    const auto packet = build_connect_request(t.transaction_id);
+    const auto packet = udp::build_connect(t.transaction_id);
     if (::send(t.sock.get(), packet.data(), packet.size(), 0) < 0) {
         fail_send(t, "connect");
         return;
@@ -610,7 +369,7 @@ void TrackerManager::send_connect_request(TrackerSession& t) {
 // success and ignored-noise both return true (nothing for the caller to do)
 bool TrackerManager::recv_connect(TrackerSession& t) {
     uint8_t buf[16];
-    ssize_t n = ::recv(t.sock.get(), buf, sizeof(buf), 0);
+    const ssize_t n = ::recv(t.sock.get(), buf, sizeof(buf), 0);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
             return true;
@@ -618,29 +377,21 @@ bool TrackerManager::recv_connect(TrackerSession& t) {
             t.address.host, t.address.port, std::strerror(errno));
         return false;
     }
-    if (n < 16) {
-        log(LogLevel::Trace, "ignoring short connect response from {}:{} ({} bytes)",
-            t.address.host, t.address.port, n);
-        return true;
-    }
-    uint32_t action, txn;
-    memcpy(&action, buf,     4);   action = ntohl(action);
-    memcpy(&txn,buf + 4, 4);   txn    = ntohl(txn);
 
-    if (action != 0 || txn != t.transaction_id) {
+    const auto connection_id =
+        udp::parse_connect(buf, static_cast<size_t>(n), t.transaction_id);
+    if (!connection_id) {
         log(LogLevel::Trace,
-            "ignoring unexpected connect response from {}:{} "
-            "(action={}, txn={:#010x}, expected txn={:#010x})",
-            t.address.host, t.address.port, action, txn, t.transaction_id);
+            "ignoring invalid connect response from {}:{} ({} bytes, expected txn={:#010x})",
+            t.address.host, t.address.port, n, t.transaction_id);
         return true;
     }
 
-    uint64_t cid; memcpy(&cid, buf + 8, 8);
     const auto now = std::chrono::steady_clock::now();
     const auto rtt = std::chrono::duration_cast<std::chrono::milliseconds>(
                          now - t.connected_at);
 
-    t.connection_id = be64toh(cid);
+    t.connection_id = *connection_id;
     t.connected_at  = now;
     t.retries       = 0;
     t.state         = TrackerState::Connected;
@@ -677,7 +428,7 @@ void TrackerManager::send_announce(TrackerSession& t, const AnnounceParams& stat
     t.transaction_id = next_random();
     t.in_flight      = event;
 
-    auto packet = build_announce_request(t, event, peer_id_, torrent_.info_hash,
+    auto packet = udp::build_announce(t, event, peer_id_, torrent_.info_hash,
                                          listen_port_, stats);
 
     if (::send(t.sock.get(), packet.data(), packet.size(), 0) < 0) {
@@ -705,7 +456,7 @@ bool TrackerManager::recv_announce(TrackerSession& t, std::vector<Peer>& out) {
             return false;
         }
 
-        AnnounceReply r = parse_announce_reply(buf_.data(), static_cast<size_t>(n),
+        AnnounceReply r = udp::parse_announce(buf_.data(), static_cast<size_t>(n),
                                                t.transaction_id);
         if (r.kind == AnnounceReply::Ignore) {
             log(LogLevel::Trace, "ignoring {} byte datagram from {}:{}",

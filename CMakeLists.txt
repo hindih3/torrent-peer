@@ -41,6 +41,8 @@ add_library(torrent_peer_lib STATIC
         src/runtime/peer/peer_manager.cpp
         src/runtime/piece/piece_manager.cpp
         src/runtime/tracker/tracker_manager.cpp
+        src/runtime/tracker/wire_http.cpp
+        src/runtime/tracker/wire_udp.cpp
         src/runtime/peer/inbound.cpp
         src/runtime/peer/outbound.cpp
 )
