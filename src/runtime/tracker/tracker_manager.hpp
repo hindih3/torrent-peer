@@ -60,6 +60,8 @@ struct TrackerSession {
     uint32_t transaction_id = 0;
     uint32_t key = 0;
 
+    std::string response;   // HTTP only: bytes received so far, complete at EOF
+
     // connected_at has a dual-purpose. send_connect sets it to the send time so
     // recv_connect can log the round-trip time, then recv_connect overwrites it
     // with the time the connection ID arrived, for the 60-second expiry. They
@@ -106,11 +108,16 @@ private:
 
     static void open_udp_socket(TrackerSession& t, const sockaddr_in& addr);
 
+    static void open_tcp_socket(TrackerSession& t, const sockaddr_in& addr);
+
     static void fail_backoff(TrackerSession& t);
 
     static void begin_connect(TrackerSession& t);
 
     static void send_connect_request(TrackerSession& t);
+
+    [[nodiscard]] bool finish_http_connect(TrackerSession& t, const AnnounceParams& stats);
+    [[nodiscard]] bool recv_http_response(TrackerSession& t, std::vector<Peer>& out);
 
     [[nodiscard]] static bool recv_connect(TrackerSession& t);
 

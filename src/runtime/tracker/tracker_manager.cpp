@@ -17,6 +17,7 @@
 
 namespace {
     constexpr auto kResolvingDeadline = std::chrono::milliseconds(50);
+    constexpr auto kMaxHttpResponse   = 64 * 1024;
 
     std::chrono::seconds response_timeout(const TrackerSession& t) {
         return std::chrono::seconds(15 << t.retries);   // BEP 15: 15 * 2^n
@@ -305,6 +306,15 @@ namespace {
             throw std::runtime_error(std::string("socket: ") + strerror(errno));
         return sock;
     }
+
+    UniqueFd create_tcp_ipv4_socket() {
+        UniqueFd sock(::socket(AF_INET, SOCK_STREAM, 0));
+        if (!sock)
+            throw std::runtime_error(std::string("socket: ") + strerror(errno));
+        return sock;
+    }
+
+    
 }
 
 TrackerManager::TrackerManager(const TorrentFile& torrent,
@@ -322,8 +332,9 @@ TrackerManager::TrackerManager(const TorrentFile& torrent,
             try {
                 TrackerSession tracker;
                 tracker.address = parse_tracker_url(url);
-                if (tracker.address.scheme != TrackerScheme::Udp)
-                    throw std::runtime_error("only UDP trackers supported for now");
+                if (tracker.address.scheme == TrackerScheme::Https ||
+                    tracker.address.scheme == TrackerScheme::Wss)
+                    throw std::runtime_error("HTTPS/WebSocket trackers not supported");
 
                 tracker.key = key_;
                 log(LogLevel::Debug, "added tracker {}:{}",
@@ -344,8 +355,14 @@ TrackerManager::TrackerManager(const TorrentFile& torrent,
 std::vector<pollfd> TrackerManager::build_fds() const {
     std::vector<pollfd> pfds;
     pfds.reserve(trackers_.size());
-    for (const auto& t : trackers_)
-        pfds.push_back({.fd = t.sock.get(), .events = POLLIN, .revents = 0});
+
+    for (const auto& t : trackers_) {
+        short events = POLLIN;
+        if (t.address.scheme == TrackerScheme::Http && t.state == TrackerState::Connecting)
+            events = POLLOUT;
+
+        pfds.push_back({.fd = t.sock.get(), .events = events, .revents = 0});
+    }
     return pfds;
 }
 
@@ -359,15 +376,23 @@ std::vector<Peer> TrackerManager::tick(const std::span<const pollfd> pfds, const
 
     // Pass 1: packet-driven transitions
     for (size_t i = 0; i < trackers_.size(); ++i) {
-        if (!(pfds[i].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+        if (!(pfds[i].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP))) continue;
         auto& t = trackers_[i];
 
         bool ok = true;
         using enum TrackerState;
-        switch (t.state) {
-            case Connecting: ok = recv_connect(t); break;
-            case Announcing: ok = recv_announce(t, fresh); break;
-            default: drain(t); break;
+        if (t.address.scheme == TrackerScheme::Http) {
+            switch (t.state) {
+                case Connecting: ok = finish_http_connect(t, stats); break;  // SO_ERROR, send GET → Announcing
+                case Announcing: ok = recv_http_response(t, fresh); break;   // append; on EOF parse → handle_announce_reply
+                default: break;                                              // no socket in any other state
+            }
+        } else {
+            switch (t.state) {                                               // untouched
+                case Connecting: ok = recv_connect(t); break;
+                case Announcing: ok = recv_announce(t, fresh); break;
+                default: drain(t); break;
+            }
         }
         if (!ok) fail_backoff(t);
     }
@@ -435,7 +460,22 @@ void TrackerManager::open_udp_socket(TrackerSession& t, const sockaddr_in& addr)
     log(LogLevel::Trace, "opened UDP socket fd={} to {}:{}", t.sock.get(), t.address.host, t.address.port);
 }
 
+void TrackerManager::open_tcp_socket(TrackerSession& t, const sockaddr_in& addr) {
+    UniqueFd sock = create_tcp_ipv4_socket();
+    fcntl(sock.get(), F_SETFL, fcntl(sock.get(), F_GETFL, 0) | O_NONBLOCK);
+
+    if (::connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0
+        && errno != EINPROGRESS) {
+        const int err = errno;
+        throw std::runtime_error("connect failed for " + t.address.host +
+                                 ": " + std::strerror(err));
+    }
+    t.sock = std::move(sock);
+    log(LogLevel::Trace, "opened TCP socket fd={} to {}:{}", t.sock.get(), t.address.host, t.address.port);
+}
+
 void TrackerManager::fail_backoff(TrackerSession& t) {
+    if (t.address.scheme == TrackerScheme::Http) t.sock.reset();
     t.state = TrackerState::Disconnected;
     t.retries = std::min(t.retries + 1, 8);
     auto delay = response_timeout(t); // 15·2^n
@@ -481,6 +521,72 @@ void TrackerManager::begin_connect(TrackerSession& t) {
     worker.detach();
 
     t.state = TrackerState::Resolving;
+}
+
+// The TCP handshake finished (or failed): check it, then send the GET.
+// Returns false only when the caller must fail_backoff.
+bool TrackerManager::finish_http_connect(TrackerSession& t, const AnnounceParams& stats) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(t.sock.get(), SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
+    if (err != 0) {
+        log(LogLevel::Debug, "connect to {}:{} failed: {}",
+            t.address.host, t.address.port, std::strerror(err));
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto rtt = std::chrono::duration_cast<std::chrono::milliseconds>(now - t.connected_at);
+    log(LogLevel::Debug, "connected to tracker {}:{} over TCP ({}ms)",
+        t.address.host, t.address.port, rtt.count());
+
+    const TrackerEvent event = pending_event(t);
+    t.in_flight = event;
+    const std::string request = build_http_announce(t, event, peer_id_, torrent_.info_hash,
+                                                    listen_port_, stats);
+
+    // a few hundred bytes into a fresh send buffer: all of it goes, or it's a failure
+    const ssize_t n = ::send(t.sock.get(), request.data(), request.size(), MSG_NOSIGNAL);
+    if (n < 0 || static_cast<size_t>(n) != request.size()) {
+        log(LogLevel::Debug, "send announce to {}:{} failed: {}",
+            t.address.host, t.address.port, n < 0 ? std::strerror(errno) : "short write");
+        return false;
+    }
+
+    t.response.clear();
+    t.state       = TrackerState::Announcing;
+    t.next_action = now + response_timeout(t);
+    log(LogLevel::Debug, "sent HTTP announce to {}:{} (event={}, left={})",
+        t.address.host, t.address.port, static_cast<uint32_t>(event), stats.left);
+    return true;
+}
+
+// Append whatever arrived; at EOF the response is complete, so parse and apply it.
+// Returns false only when the caller must fail_backoff.
+bool TrackerManager::recv_http_response(TrackerSession& t, std::vector<Peer>& out) {
+    while (true) {
+        const ssize_t n = ::recv(t.sock.get(), buf_.data(), buf_.size(), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return true;   // more comes later
+            log(LogLevel::Debug, "recv from {}:{} failed: {}",
+                t.address.host, t.address.port, std::strerror(errno));
+            return false;
+        }
+        if (n == 0) break;                                // EOF: the server sent everything
+
+        t.response.append(reinterpret_cast<const char*>(buf_.data()), static_cast<size_t>(n));
+        if (t.response.size() > kMaxHttpResponse) {
+            log(LogLevel::Debug, "{}:{} response over {} bytes, giving up",
+                t.address.host, t.address.port, kMaxHttpResponse);
+            return false;
+        }
+    }
+
+    t.sock.reset();                       // EOF stays readable forever: close before poll() sees it
+    AnnounceReply r = parse_http_announce(t.response);
+    t.response.clear();
+    return handle_announce_reply(t, std::move(r), out);
 }
 
 // Requires t.sock to be open.
@@ -654,6 +760,7 @@ void TrackerManager::drain(TrackerSession& t) {
 }
 
 void TrackerManager::on_timeout(TrackerSession& t, std::chrono::steady_clock::time_point now) {
+    if (t.address.scheme == TrackerScheme::Http) t.sock.reset();
     t.retries     = std::min(t.retries + 1, 8);
     t.state       = TrackerState::Disconnected;
     t.next_action = now;
@@ -674,13 +781,25 @@ void TrackerManager::advance(TrackerSession& t, const AnnounceParams& stats,
             if (t.lookup.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 return;   // still resolving, check again next tick
             try {
-                open_udp_socket(t, t.lookup.get());
+                if (t.address.scheme == TrackerScheme::Udp) {
+                    open_udp_socket(t, t.lookup.get());
+                } else {
+                    open_tcp_socket(t, t.lookup.get());
+                }
             } catch (const std::exception& e) {
                 log(LogLevel::Debug, "connect failed for {}: {}", t.address.host, e.what());
                 fail_backoff(t);
                 return;
             }
-            send_connect_request(t);
+            if (t.address.scheme == TrackerScheme::Udp) {
+                send_connect_request(t);
+            } else {
+                const auto now = std::chrono::steady_clock::now();   // handshake started: wait for POLLOUT
+                t.state        = TrackerState::Connecting;
+                t.connected_at = now;
+                t.next_action  = now + response_timeout(t);
+            }
+
             return;
 
         case Connecting:
