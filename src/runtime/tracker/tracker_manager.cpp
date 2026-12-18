@@ -597,12 +597,17 @@ void TrackerManager::begin_shutdown() {
                 t.next_action = now;
                 break;
             case Idle:
-            case Announcing:                // send_announce sends 'stopped', reconnecting if needed
-                t.state = Connected;
+            case Announcing:
+                if (t.address.scheme == TrackerScheme::Http) {
+                    t.sock.reset();             // drop any half-read reply; a fresh connection carries 'stopped'
+                    t.state = Disconnected;
+                } else {
+                    t.state = Connected;        // send_announce sends 'stopped', reconnecting if needed
+                }
                 t.next_action = now;
                 break;
-            case Resolving:                 // lookup finishes → connect → 'stopped'
-            case Connecting:                // reply leads to Connected, then 'stopped'
+            case Resolving:        // UDP: reply -> Connected -> 'stopped'; HTTP: handshake -> GET carries 'stopped'
+            case Connecting:       // reply leads to Connected, then 'stopped'
             case Connected:
             case Stopped:
                 break;
