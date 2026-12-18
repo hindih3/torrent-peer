@@ -101,17 +101,17 @@ public:
 
 private:
     static std::vector<uint8_t> build_connect_request(uint32_t transaction_id);
-    static std::vector<uint8_t> build_announce_request(
-        const TrackerSession& t, TrackerEvent e, const std::string& peer_id,
-        const std::array<uint8_t,20>& info_hash, uint16_t port, const AnnounceParams &p);
 
     static uint32_t next_random();
 
-    static void open_socket(TrackerSession &t, const sockaddr_in &addr);
+    static void open_udp_socket(TrackerSession& t, const sockaddr_in& addr);
 
     static void fail_backoff(TrackerSession& t);
 
-    static void send_connect(TrackerSession& t);
+    static void begin_connect(TrackerSession& t);
+
+    static void send_connect_request(TrackerSession& t);
+
     [[nodiscard]] static bool recv_connect(TrackerSession& t);
 
     [[nodiscard]] TrackerEvent pending_event(const TrackerSession& t) const;

@@ -113,6 +113,49 @@ namespace {
         freeaddrinfo(res);
         return addr;
     }
+    
+    std::vector<uint8_t> build_announce_request(
+    const TrackerSession& t, TrackerEvent e, const std::string& peer_id,
+    const std::array<uint8_t,20>& info_hash, const uint16_t port, const AnnounceParams& p) {
+
+        if (peer_id.size() != 20)
+            throw std::runtime_error("peer_id must be exactly 20 bytes");
+
+        log(LogLevel::Trace,
+            "building announce request for {}:{} (txn={:#010x}, event={}, port={}, "
+            "downloaded={}, left={}, uploaded={})",
+            t.address.host, t.address.port, t.transaction_id,
+            static_cast<uint32_t>(e), port, p.downloaded, p.left, p.uploaded);
+
+        std::vector<uint8_t> packet(98);
+        uint64_t conn_id_be = htobe64(t.connection_id);
+        uint32_t action_be  = htonl(1);
+        uint32_t txn_be     = htonl(t.transaction_id);
+        uint64_t down_be    = htobe64(p.downloaded);
+        uint64_t left_be    = htobe64(p.left);
+        uint64_t up_be      = htobe64(p.uploaded);
+        uint32_t event_be   = htonl(e);
+        uint32_t ip         = 0;           // default IP
+        uint32_t key        = htonl(t.key);
+        int32_t  num_want   = htonl(-1);   // request default num of peers
+        uint16_t port_be    = htons(port);
+
+        memcpy(packet.data(),      &conn_id_be, 8);
+        memcpy(packet.data() + 8,  &action_be,  4);
+        memcpy(packet.data() + 12, &txn_be,     4);
+        memcpy(packet.data() + 16, info_hash.data(), 20);
+        memcpy(packet.data() + 36, peer_id.data(),   20);
+        memcpy(packet.data() + 56, &down_be,    8);
+        memcpy(packet.data() + 64, &left_be,    8);
+        memcpy(packet.data() + 72, &up_be,      8);
+        memcpy(packet.data() + 80, &event_be,   4);
+        memcpy(packet.data() + 84, &ip,         4);
+        memcpy(packet.data() + 88, &key,        4);
+        memcpy(packet.data() + 92, &num_want,   4);
+        memcpy(packet.data() + 96, &port_be,    2);
+        return packet;
+    }
+
 
     UniqueFd create_udp_ipv4_socket() {
         UniqueFd sock(::socket(AF_INET, SOCK_DGRAM, 0));
@@ -231,65 +274,23 @@ std::vector<uint8_t> TrackerManager::build_connect_request(const uint32_t transa
     return packet;
 }
 
-std::vector<uint8_t> TrackerManager::build_announce_request(
-    const TrackerSession& t, TrackerEvent e, const std::string& peer_id,
-    const std::array<uint8_t,20>& info_hash, const uint16_t port, const AnnounceParams& p) {
-
-    if (peer_id.size() != 20)
-        throw std::runtime_error("peer_id must be exactly 20 bytes");
-
-    log(LogLevel::Trace,
-        "building announce request for {}:{} (txn={:#010x}, event={}, port={}, "
-        "downloaded={}, left={}, uploaded={})",
-        t.address.host, t.address.port, t.transaction_id,
-        static_cast<uint32_t>(e), port, p.downloaded, p.left, p.uploaded);
-
-    std::vector<uint8_t> packet(98);
-    uint64_t conn_id_be = htobe64(t.connection_id);
-    uint32_t action_be  = htonl(1);
-    uint32_t txn_be     = htonl(t.transaction_id);
-    uint64_t down_be    = htobe64(p.downloaded);
-    uint64_t left_be    = htobe64(p.left);
-    uint64_t up_be      = htobe64(p.uploaded);
-    uint32_t event_be   = htonl(e);
-    uint32_t ip         = 0;           // default IP
-    uint32_t key        = htonl(t.key);
-    int32_t  num_want   = htonl(-1);   // request default num of peers
-    uint16_t port_be    = htons(port);
-
-    memcpy(packet.data(),      &conn_id_be, 8);
-    memcpy(packet.data() + 8,  &action_be,  4);
-    memcpy(packet.data() + 12, &txn_be,     4);
-    memcpy(packet.data() + 16, info_hash.data(), 20);
-    memcpy(packet.data() + 36, peer_id.data(),   20);
-    memcpy(packet.data() + 56, &down_be,    8);
-    memcpy(packet.data() + 64, &left_be,    8);
-    memcpy(packet.data() + 72, &up_be,      8);
-    memcpy(packet.data() + 80, &event_be,   4);
-    memcpy(packet.data() + 84, &ip,         4);
-    memcpy(packet.data() + 88, &key,        4);
-    memcpy(packet.data() + 92, &num_want,   4);
-    memcpy(packet.data() + 96, &port_be,    2);
-    return packet;
-}
-
 uint32_t TrackerManager::next_random() {
     static std::random_device rd;
     std::uniform_int_distribution<uint32_t> dist;
     return dist(rd);
 }
 
-void TrackerManager::open_socket(TrackerSession& t, const sockaddr_in& addr) {
+void TrackerManager::open_udp_socket(TrackerSession& t, const sockaddr_in& addr) {
     UniqueFd sock = create_udp_ipv4_socket();
     fcntl(sock.get(), F_SETFL, fcntl(sock.get(), F_GETFL, 0) | O_NONBLOCK);
 
-    if (connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == -1) {
+    if (connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
         const int err = errno;
         throw std::runtime_error("connect failed for " + t.address.host +
                                  ": " + std::strerror(err));
     }
     t.sock = std::move(sock);
-    log(LogLevel::Trace, "opened socket fd={} to {}:{}", t.sock.get(), t.address.host, t.address.port);
+    log(LogLevel::Trace, "opened UDP socket fd={} to {}:{}", t.sock.get(), t.address.host, t.address.port);
 }
 
 void TrackerManager::fail_backoff(TrackerSession& t) {
@@ -316,28 +317,32 @@ void TrackerManager::fail_send(TrackerSession& t, const char* what) {
     fail_backoff(t);
 }
 
-
-void TrackerManager::send_connect(TrackerSession& t) {
-    if (!t.sock) {
-        log(LogLevel::Trace, "resolving {}:{}", t.address.host, t.address.port);
-
-        std::promise<sockaddr_in> promise;
-        t.lookup = promise.get_future();
-
-        std::thread worker([host = t.address.host, port = t.address.port,
-                            p = std::move(promise)]() mutable {
-            try {
-                p.set_value(resolve(host, port));
-            } catch (...) {
-                p.set_exception(std::current_exception());
-            }
-        });
-        worker.detach();
-
-        t.state = TrackerState::Resolving;
+void TrackerManager::begin_connect(TrackerSession& t) {
+    if (t.sock) {
+        send_connect_request(t);
         return;
     }
 
+    log(LogLevel::Trace, "resolving {}:{}", t.address.host, t.address.port);
+
+    std::promise<sockaddr_in> promise;
+    t.lookup = promise.get_future();
+
+    std::thread worker([host = t.address.host, port = t.address.port,
+                        p = std::move(promise)]() mutable {
+        try {
+            p.set_value(resolve(host, port));
+        } catch (...) {
+            p.set_exception(std::current_exception());
+        }
+    });
+    worker.detach();
+
+    t.state = TrackerState::Resolving;
+}
+
+// Requires t.sock to be open.
+void TrackerManager::send_connect_request(TrackerSession& t) {
     t.transaction_id = next_random();
     const auto packet = build_connect_request(t.transaction_id);
     if (::send(t.sock.get(), packet.data(), packet.size(), 0) < 0) {
@@ -520,20 +525,20 @@ void TrackerManager::advance(TrackerSession& t, const AnnounceParams& stats,
     using enum TrackerState;
     switch (t.state) {
         case Disconnected:
-            if (now >= t.next_action) send_connect(t);
+            if (now >= t.next_action) begin_connect(t);
             return;
 
         case Resolving:
             if (t.lookup.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 return;   // still resolving, check again next tick
             try {
-                open_socket(t, t.lookup.get());
+                open_udp_socket(t, t.lookup.get());
             } catch (const std::exception& e) {
                 log(LogLevel::Debug, "connect failed for {}: {}", t.address.host, e.what());
                 fail_backoff(t);
                 return;
             }
-            send_connect(t);
+            send_connect_request(t);
             return;
 
         case Connecting:
