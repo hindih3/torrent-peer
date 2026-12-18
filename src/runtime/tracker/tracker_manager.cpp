@@ -90,6 +90,20 @@ namespace {
             throw std::runtime_error(std::string("socket: ") + strerror(errno));
         return sock;
     }
+
+    const char* state_name(const TrackerState s) {
+        switch (s) {
+            using enum TrackerState;
+            case Disconnected: return "disconnected";
+            case Resolving:    return "resolving";
+            case Connecting:   return "connecting";
+            case Connected:    return "connected";
+            case Announcing:   return "announcing";
+            case Idle:         return "idle";
+            case Stopped:      return "stopped";
+        }
+        return "?";
+    }
 }
 
 TrackerManager::TrackerManager(const TorrentFile& torrent,
@@ -624,5 +638,7 @@ bool TrackerManager::shutdown_done() const {
 void TrackerManager::log_unfinished() const {
     for (const auto& t : trackers_)
         if (t.state != TrackerState::Stopped)
-            log(LogLevel::Info, "{}:{} didn't acknowledge stopped", t.address.host, t.address.port);
+            log(LogLevel::Info, "{}://{}:{} didn't acknowledge stopped (still {})",
+                t.address.scheme == TrackerScheme::Udp ? "udp" : "http",
+                t.address.host, t.address.port, state_name(t.state));
 }
