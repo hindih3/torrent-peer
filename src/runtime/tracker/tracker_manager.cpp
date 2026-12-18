@@ -77,15 +77,8 @@ namespace {
         return addr;
     }
 
-    UniqueFd create_udp_ipv4_socket() {
-        UniqueFd sock(::socket(AF_INET, SOCK_DGRAM, 0));
-        if (!sock)
-            throw std::runtime_error(std::string("socket: ") + strerror(errno));
-        return sock;
-    }
-
-    UniqueFd create_tcp_ipv4_socket() {
-        UniqueFd sock(::socket(AF_INET, SOCK_STREAM, 0));
+    UniqueFd create_ipv4_socket(const int type) {
+        UniqueFd sock(::socket(AF_INET, type, 0));
         if (!sock)
             throw std::runtime_error(std::string("socket: ") + strerror(errno));
         return sock;
@@ -221,7 +214,7 @@ uint32_t TrackerManager::next_random() {
 }
 
 void TrackerManager::open_udp_socket(TrackerSession& t, const sockaddr_in& addr) {
-    UniqueFd sock = create_udp_ipv4_socket();
+    UniqueFd sock = create_ipv4_socket(SOCK_DGRAM);
     fcntl(sock.get(), F_SETFL, fcntl(sock.get(), F_GETFL, 0) | O_NONBLOCK);
 
     if (connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
@@ -234,7 +227,7 @@ void TrackerManager::open_udp_socket(TrackerSession& t, const sockaddr_in& addr)
 }
 
 void TrackerManager::open_tcp_socket(TrackerSession& t, const sockaddr_in& addr) {
-    UniqueFd sock = create_tcp_ipv4_socket();
+    UniqueFd sock = create_ipv4_socket(SOCK_STREAM);
     fcntl(sock.get(), F_SETFL, fcntl(sock.get(), F_GETFL, 0) | O_NONBLOCK);
 
     if (::connect(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0
@@ -559,7 +552,7 @@ void TrackerManager::advance(TrackerSession& t, const AnnounceParams& stats,
             if (t.address.scheme == TrackerScheme::Udp) {
                 send_connect_request(t);
             } else {
-                const auto now = std::chrono::steady_clock::now();   // handshake started: wait for POLLOUT
+                now = std::chrono::steady_clock::now();   // handshake started: wait for POLLOUT
                 t.state        = TrackerState::Connecting;
                 t.connected_at = now;
                 t.next_action  = now + response_timeout(t);
