@@ -101,7 +101,7 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 
 * **One Session, many managers.** The bulk of the program is accessed through
   session, an orchestrator class that controls five narrowly scoped managers:
-  - `TrackerManager` UDP tracker communication
+  - `TrackerManager` UDP and HTTP tracker communication
   - `PeerManager`    peer connections / wire protocol
   - `PieceManager`   piece selection and verification
   - `BanManager`     bad-data attribution and bans
@@ -155,11 +155,14 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
   leecher in at 30 s, and the rechoke at 40 s keeps it and chokes the slowest one.
 
 
-* **Tracker state machine.** Each UDP tracker (BEP 15) runs its own
-  connect/announce cycle with exponential backoff, connection-ID expiry, and
-  periodic re-announce, all non-blocking inside the same loop. Announces
-  carry live progress (`downloaded`, `uploaded`, `left`), and `completed` is
-  sent as soon as the download finishes, but never when resuming an
+* **Tracker state machine.** Each tracker runs its own connect/announce cycle with 
+  exponential backoff and periodic re-announce, all non-blocking inside the same 
+  loop. UDP (BEP 15) and HTTP (BEP 3) trackers share the scheduling, backoff, 
+  events and shutdown; only the exchange differs: a UDP tracker gets a connect 
+  packet and a connection ID that expires, while an HTTP tracker gets a fresh 
+  non-blocking TCP connection per announce, read until the server closes it. 
+  Announces carry live progress (`downloaded`, `uploaded`, `left`), and `completed` 
+  is sent as soon as the download finishes, but never when resuming an 
   already-complete download. There is also a shutdown period where the client
   attempts to send `stopped` to connected trackers for up to 5 seconds.
 
@@ -224,7 +227,7 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 
 **Not supported**
 
-- HTTP/HTTPS trackers and web seeds; only UDP trackers (BEP 15)
+- HTTPS and WebSocket trackers, and web seeds; UDP (BEP 15) and plain HTTP (BEP 3) trackers only
 - Magnet links (BEP 9); a `.torrent` file is required
 - DHT, PEX, the fast extension (BEP 6), and the extension protocol (BEP 10)
 - Protocol encryption (MSE/PE)
@@ -258,3 +261,4 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 - [BEP 3 : The BitTorrent Protocol Specification](https://www.bittorrent.org/beps/bep_0003.html)
 - [BEP 15 : UDP Tracker Protocol](https://www.bittorrent.org/beps/bep_0015.html)
 - [BEP 12 : Multitracker Metadata Extension](https://www.bittorrent.org/beps/bep_0012.html)
+- [BEP 23 : Tracker Returns Compact Peer Lists](https://www.bittorrent.org/beps/bep_0023.html)
