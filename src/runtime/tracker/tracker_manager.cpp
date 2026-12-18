@@ -613,8 +613,8 @@ void TrackerManager::begin_shutdown() {
                 }
                 t.next_action = now;
                 break;
-            case Resolving:        // UDP: reply -> Connected -> 'stopped'; HTTP: handshake -> GET carries 'stopped'
-            case Connecting:       // reply leads to Connected, then 'stopped'
+            case Resolving:        // lookup finishes → connect → 'stopped'
+            case Connecting:       // UDP: reply → Connected → 'stopped'; HTTP: handshake → GET carries 'stopped'
             case Connected:
             case Stopped:
                 break;
