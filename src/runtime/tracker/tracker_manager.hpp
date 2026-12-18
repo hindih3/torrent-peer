@@ -11,15 +11,10 @@
 #include <poll.h>
 #include <span>
 
+#include "announce.hpp"
 #include "metainfo/torrent.hpp"
 #include "core/types.hpp"
 #include "core/unique_fd.hpp"
-
-constexpr uint64_t kBitTorrentProtocol = 0x41727101980;
-
-enum TrackerEvent : uint8_t {
-    EventNone = 0, EventCompleted = 1, EventStarted = 2, EventStopped = 3
-};
 
 enum Reported : uint8_t { ReportedNothing, ReportedStarted, ReportedCompleted };
 
@@ -31,13 +26,6 @@ struct TrackerAddress {
     std::string path;
     std::string host;
     std::string port;
-};
-
-struct AnnounceReply {
-    enum Kind { Ignore, Ok, Error } kind = Ignore;
-    uint32_t interval = 0, leechers = 0, seeders = 0;
-    std::vector<Peer> peers;
-    std::string error;
 };
 
 enum class TrackerState {
@@ -78,12 +66,6 @@ struct TrackerSession {
     uint32_t leechers = 0;
 };
 
-struct AnnounceParams {
-    uint64_t downloaded;
-    uint64_t uploaded;
-    uint64_t left;
-};
-
 class TrackerManager {
 public:
     TrackerManager(const TorrentFile& torrent,
@@ -102,8 +84,6 @@ public:
     void log_unfinished() const;
 
 private:
-    static std::vector<uint8_t> build_connect_request(uint32_t transaction_id);
-
     static uint32_t next_random();
 
     static void open_udp_socket(TrackerSession& t, const sockaddr_in& addr);
