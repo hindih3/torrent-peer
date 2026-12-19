@@ -67,7 +67,6 @@ namespace {
     sockaddr_in resolve(const std::string& host, const std::string& port) {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family   = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
 
         if (int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res); rc != 0)
             throw std::runtime_error("DNS resolution failed for " + host +
