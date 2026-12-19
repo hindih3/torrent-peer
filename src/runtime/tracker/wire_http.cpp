@@ -41,11 +41,11 @@ namespace http {
                 byte == '-' || byte == '.' ||
                 byte == '_' || byte == '~') {
                 encoded += static_cast<char>(byte);
-                } else {
-                    encoded += '%';
-                    encoded += hex[byte >> 4];
-                    encoded += hex[byte & 0x0F];
-                }
+            } else {
+                encoded += '%';
+                encoded += hex[byte >> 4];
+                encoded += hex[byte & 0x0F];
+            }
         }
 
         return encoded;
