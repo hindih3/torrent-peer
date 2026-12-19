@@ -268,8 +268,13 @@ void TrackerManager::fail_send(TrackerSession& t, const char* what) {
 
 void TrackerManager::begin_connect(TrackerSession& t) {
     if (t.sock) {
-        send_connect_request(t);
-        return;
+        if (t.address.scheme == TrackerScheme::Udp) {
+            send_connect_request(t);
+            return;
+        }
+        log(LogLevel::Error, "{}:{} HTTP socket still open on reconnect, closing it",
+            t.address.host, t.address.port);
+        t.sock.reset();
     }
 
     log(LogLevel::Trace, "resolving {}:{}", t.address.host, t.address.port);
