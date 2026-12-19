@@ -25,9 +25,9 @@ struct TrackerAddress {
 };
 
 enum class TrackerState {
-    Disconnected,   // no valid connection_id; must connect
+    Disconnected,   // no connection; next_action is when to (re)connect
     Resolving,      // DNS lookup running on a worker thread
-    Connecting,     // connect sent, awaiting connection_id
+    Connecting,     // UDP: connect sent, awaiting connection_id; HTTP: TCP handshake in progress
     Connected,      // have connection_id, ready to announce
     Announcing,     // announce sent, awaiting response
     Idle,           // announced; next announce due at next_action
@@ -46,12 +46,14 @@ struct TrackerSession {
 
     std::string response;   // HTTP only: bytes received so far, complete at EOF
 
-    // connected_at has a dual-purpose. send_connect sets it to the send time so
-    // recv_connect can log the round-trip time, then recv_connect overwrites it
+    // connected_at has a dual-purpose. send_connect_request sets it to the send time
+    // so recv_connect can log the round-trip time, then recv_connect overwrites it
     // with the time the connection ID arrived, for the 60-second expiry. They
-    // never conflict because the former expires the moment the latter begins
+    // never conflict because the former expires the moment the latter begins.
+    // HTTP sets it when the TCP connect starts, for the handshake RTT log
     std::chrono::steady_clock::time_point connected_at;
-    std::chrono::steady_clock::time_point next_action;  // when Idle expires
+    // Idle: next announce; Connecting/Announcing: reply deadline; Disconnected: retry time
+    std::chrono::steady_clock::time_point next_action;
     int retries = 0;
 
     TrackerEvent in_flight = EventNone;

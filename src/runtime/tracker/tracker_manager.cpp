@@ -171,7 +171,7 @@ std::vector<Peer> TrackerManager::tick(const std::span<const pollfd> pfds, const
                 default: break;                                              // no socket in any other state
             }
         } else {
-            switch (t.state) {                                               // untouched
+            switch (t.state) {
                 case Connecting: ok = recv_connect(t); break;
                 case Announcing: ok = recv_announce(t, fresh); break;
                 default: drain(t); break;
