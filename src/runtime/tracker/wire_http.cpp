@@ -9,6 +9,10 @@
 #include "core/log.hpp"
 #include "metainfo/parser.hpp"
 
+namespace {
+    constexpr int kNumWant = 200;
+}
+
 // BEP 23 started as an HTTP tracker extension; BEP 15 reuses its peer format
 void append_compact_peers(const uint8_t* p, size_t n, std::vector<Peer>& out) {
     for (size_t off = 0; off + 6 <= n; off += 6) {
@@ -77,6 +81,7 @@ namespace http {
         target += "&downloaded=" + std::to_string(p.downloaded);
         target += "&left="       + std::to_string(p.left);
         target += "&compact=1";
+        target += "&numwant="    + std::to_string(kNumWant);
         target += "&key="        + std::to_string(t.key);
         if (event) target += std::string("&event=") + event;
 
