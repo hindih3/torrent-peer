@@ -152,10 +152,27 @@ namespace http {
             r.seeders  = to_u32(field("complete"));
             r.leechers = to_u32(field("incomplete"));
 
-            // a list of dicts here means the tracker ignored compact=1: treat as no peers
+            // compact string (BEP 23), or a list of dicts if the tracker ignored compact=1
             if (const BencodeValue* p = field("peers"); p && p->is_string()) {
                 const std::string& s = p->get_string();
                 append_compact_peers(reinterpret_cast<const uint8_t*>(s.data()), s.size(), r.peers);
+            } else if (p && p->is_list()) {               // tracker ignored compact=1
+                for (const BencodeValue& e : p->get_list()) {
+                    if (!e.is_dict()) continue;
+                    const auto& d = e.get_dict();
+                    const auto ip = d.find("ip"), port = d.find("port");
+                    if (ip == d.end() || !ip->second.is_string() ||
+                        port == d.end() || !port->second.is_int()) continue;
+                    const int64_t n = port->second.get_int();
+                    if (n <= 0 || n > 65535) continue;
+                    in_addr a{};                            // IPv4 only, like the dialer
+                    if (inet_pton(AF_INET, ip->second.get_string().c_str(), &a) != 1) {
+                        log(LogLevel::Debug, "skipping tracker peer {}: not an IPv4 address",
+                            ip->second.get_string());
+                        continue;
+                    }
+                    r.peers.push_back({ip->second.get_string(), std::to_string(n)});
+                }
             }
         } catch (const std::exception& e) {
             r = {};
