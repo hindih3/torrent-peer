@@ -9,8 +9,10 @@
 #include <vector>
 #include <thread>
 #include <algorithm>
-#include <unistd.h>
 #include <random>
+#include <stdexcept>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
 
 #include "wire_http.hpp"
 #include "wire_udp.hpp"
@@ -98,11 +100,33 @@ namespace {
         }
         return "?";
     }
+
+    std::unique_ptr<SSL_CTX, SslCtxFree> create_client_context() {
+        std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
+        if (!ctx) {
+            throw std::runtime_error("Failed to create SSL_CTX");
+        }
+
+        if (!SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION)) {
+            throw std::runtime_error("Failed to set minimum TLS version");
+        }
+
+        if (!SSL_CTX_set_default_verify_paths(ctx.get())) {
+            throw std::runtime_error("Failed to load default CA paths");
+        }
+
+        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+
+        return ctx;
+    }
 }
+
+void SslCtxFree::operator()(SSL_CTX* c) const { SSL_CTX_free(c); }
 
 TrackerManager::TrackerManager(const TorrentFile& torrent,
                                std::string peer_id, uint16_t listen_port)
-    : torrent_(torrent),
+    : ssl_ctx_(create_client_context()),
+      torrent_(torrent),
       peer_id_(std::move(peer_id)),
       listen_port_(listen_port),
       key_(std::random_device{}())

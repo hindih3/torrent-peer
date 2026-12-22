@@ -6,6 +6,8 @@
 #include <future>
 #include <poll.h>
 #include <span>
+#include <memory>
+#include <openssl/types.h>
 
 #include "announce.hpp"
 #include "metainfo/torrent.hpp"
@@ -64,6 +66,8 @@ struct TrackerSession {
     uint32_t leechers = 0;
 };
 
+struct SslCtxFree { void operator()(SSL_CTX* c) const; };
+
 class TrackerManager {
 public:
     TrackerManager(const TorrentFile& torrent,
@@ -111,6 +115,7 @@ private:
     static void on_timeout(TrackerSession& t, std::chrono::steady_clock::time_point now);
     void drain(TrackerSession& t);
 
+    std::unique_ptr<SSL_CTX, SslCtxFree> ssl_ctx_;
     std::vector<TrackerSession> trackers_;
     const TorrentFile& torrent_;
     std::string peer_id_;

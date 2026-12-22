@@ -53,7 +53,7 @@ target_compile_definitions(torrent_peer_lib PUBLIC
         TP_VERSION="${PROJECT_VERSION}")
 
 target_include_directories(torrent_peer_lib PUBLIC src)
-target_link_libraries(torrent_peer_lib PRIVATE OpenSSL::Crypto Threads::Threads)
+target_link_libraries(torrent_peer_lib PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 target_compile_options(torrent_peer_lib PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(torrent-peer src/main.cpp)
