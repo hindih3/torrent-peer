@@ -87,6 +87,11 @@ namespace {
         return sock;
     }
 
+    // HTTP and HTTPS share the TCP path; WSS never gets past the constructor
+    bool is_http(const TrackerScheme s) {
+        return s == TrackerScheme::Http || s == TrackerScheme::Https;
+    }
+
     const char* state_name(const TrackerState s) {
         switch (s) {
             using enum TrackerState;
@@ -165,7 +170,7 @@ std::vector<pollfd> TrackerManager::build_fds() const {
 
     for (const auto& t : trackers_) {
         short events = POLLIN;
-        if (t.address.scheme == TrackerScheme::Http && t.state == TrackerState::Connecting)
+        if (is_http(t.address.scheme) && t.state == TrackerState::Connecting)
             events = POLLOUT;
 
         pfds.push_back({.fd = t.sock.get(), .events = events, .revents = 0});
@@ -188,7 +193,7 @@ std::vector<Peer> TrackerManager::tick(const std::span<const pollfd> pfds, const
 
         bool ok = true;
         using enum TrackerState;
-        if (t.address.scheme == TrackerScheme::Http) {
+        if (is_http(t.address.scheme)) {
             switch (t.state) {
                 case Connecting: ok = finish_http_connect(t, stats); break;  // SO_ERROR, send GET → Announcing
                 case Announcing: ok = recv_http_response(t, fresh); break;   // append; on EOF parse → handle_announce_reply
@@ -266,7 +271,7 @@ void TrackerManager::open_tcp_socket(TrackerSession& t, const sockaddr_in& addr)
 }
 
 void TrackerManager::fail_backoff(TrackerSession& t) {
-    if (t.address.scheme == TrackerScheme::Http) t.sock.reset();
+    if (is_http(t.address.scheme)) t.sock.reset();
     t.state = TrackerState::Disconnected;
     t.retries = std::min(t.retries + 1, 8);
     auto delay = response_timeout(t); // 15·2^n
@@ -548,7 +553,7 @@ void TrackerManager::drain(TrackerSession& t) {
 }
 
 void TrackerManager::on_timeout(TrackerSession& t, std::chrono::steady_clock::time_point now) {
-    if (t.address.scheme == TrackerScheme::Http) t.sock.reset();
+    if (is_http(t.address.scheme)) t.sock.reset();
     t.retries     = std::min(t.retries + 1, 8);
     t.state       = TrackerState::Disconnected;
     t.next_action = now;
@@ -635,7 +640,7 @@ void TrackerManager::begin_shutdown() {
                 break;
             case Idle:
             case Announcing:
-                if (t.address.scheme == TrackerScheme::Http) {
+                if (is_http(t.address.scheme)) {
                     t.sock.reset();             // drop any half-read reply; a fresh connection carries 'stopped'
                     t.state = Disconnected;
                 } else {
