@@ -127,6 +127,7 @@ namespace {
 }
 
 void SslCtxFree::operator()(SSL_CTX* c) const { SSL_CTX_free(c); }
+void SslFree::operator()(SSL* s) const { SSL_free(s); }
 
 TrackerManager::TrackerManager(const TorrentFile& torrent,
                                std::string peer_id, uint16_t listen_port)
@@ -267,6 +268,22 @@ void TrackerManager::open_tcp_socket(TrackerSession& t, const sockaddr_in& addr)
                                  ": " + std::strerror(err));
     }
     t.sock = std::move(sock);
+
+    if (t.address.scheme == TrackerScheme::Https) {
+        t.ssl.reset(SSL_new(ssl_ctx_.get()));
+        if (!t.ssl)
+            throw std::runtime_error("SSL_new failed for " + t.address.host);
+
+        // fd: OpenSSL reads/writes through the socket but doesn't own it
+        // tlsext_host_name: SNI, so the server knows which certificate to send
+        // set1_host: the name the certificate has to match
+        SSL* ssl = t.ssl.get();
+        if (SSL_set_fd(ssl, t.sock.get()) != 1 ||
+            SSL_set_tlsext_host_name(ssl, t.address.host.c_str()) != 1 ||
+            SSL_set1_host(ssl, t.address.host.c_str()) != 1)
+            throw std::runtime_error("TLS setup failed for " + t.address.host);
+    }
+
     log(LogLevel::Trace, "opened TCP socket fd={} to {}:{}", t.sock.get(), t.address.host, t.address.port);
 }
 

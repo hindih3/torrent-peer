@@ -14,6 +14,9 @@
 #include "core/types.hpp"
 #include "core/unique_fd.hpp"
 
+struct SslCtxFree { void operator()(SSL_CTX* c) const; };
+struct SslFree { void operator()(SSL* s) const; };
+
 enum Reported : uint8_t { ReportedNothing, ReportedStarted, ReportedCompleted };
 
 enum class TrackerScheme : uint8_t { Udp, Http, Https, Wss };
@@ -41,7 +44,8 @@ struct TrackerSession {
     TrackerState state = TrackerState::Disconnected;
 
     UniqueFd sock;
-    std::future<sockaddr_in> lookup;   // valid only while state == Resolving
+    std::unique_ptr<SSL, SslFree> ssl;  // HTTPS only
+    std::future<sockaddr_in> lookup;    // valid only while state == Resolving
     uint64_t connection_id = 0;
     uint32_t transaction_id = 0;
     uint32_t key = 0;
@@ -65,8 +69,6 @@ struct TrackerSession {
     uint32_t seeders  = 0;
     uint32_t leechers = 0;
 };
-
-struct SslCtxFree { void operator()(SSL_CTX* c) const; };
 
 class TrackerManager {
 public:
