@@ -124,6 +124,13 @@ namespace {
 
         return ctx;
     }
+
+    // ssl first: it refers to the socket's fd, so it goes before the socket closes
+    void close_connection(TrackerSession& t) {
+        t.ssl.reset();
+        t.sock.reset();
+        t.response.clear();
+    }
 }
 
 void SslCtxFree::operator()(SSL_CTX* c) const { SSL_CTX_free(c); }
@@ -288,7 +295,7 @@ void TrackerManager::open_tcp_socket(TrackerSession& t, const sockaddr_in& addr)
 }
 
 void TrackerManager::fail_backoff(TrackerSession& t) {
-    if (is_http(t.address.scheme)) t.sock.reset();
+    if (is_http(t.address.scheme)) close_connection(t);
     t.state = TrackerState::Disconnected;
     t.retries = std::min(t.retries + 1, 8);
     auto delay = response_timeout(t); // 15·2^n
@@ -320,7 +327,7 @@ void TrackerManager::begin_connect(TrackerSession& t) {
         }
         log(LogLevel::Error, "{}:{} HTTP socket still open on reconnect, closing it",
             t.address.host, t.address.port);
-        t.sock.reset();
+        close_connection(t);
     }
 
     log(LogLevel::Trace, "resolving {}:{}", t.address.host, t.address.port);
@@ -401,9 +408,8 @@ bool TrackerManager::recv_http_response(TrackerSession& t, std::vector<Peer>& ou
         }
     }
 
-    t.sock.reset();                       // EOF stays readable forever: close before poll() sees it
     AnnounceReply r = http::parse_announce(t.response);
-    t.response.clear();
+    close_connection(t);                  // EOF stays readable forever: close before poll() sees it
     return handle_announce_reply(t, std::move(r), out);
 }
 
@@ -540,7 +546,7 @@ bool TrackerManager::handle_announce_reply(TrackerSession& t, AnnounceReply&& r,
         log(LogLevel::Info, "{}:{} acknowledged stopped",
             t.address.host, t.address.port);
         t.state = TrackerState::Stopped;
-        t.sock.reset();
+        close_connection(t);
         return true;
     }
 
@@ -570,7 +576,7 @@ void TrackerManager::drain(TrackerSession& t) {
 }
 
 void TrackerManager::on_timeout(TrackerSession& t, std::chrono::steady_clock::time_point now) {
-    if (is_http(t.address.scheme)) t.sock.reset();
+    if (is_http(t.address.scheme)) close_connection(t);
     t.retries     = std::min(t.retries + 1, 8);
     t.state       = TrackerState::Disconnected;
     t.next_action = now;
@@ -647,7 +653,7 @@ void TrackerManager::begin_shutdown() {
     for (auto& t : trackers_) {
         if (t.reported == ReportedNothing) {
             t.state = TrackerState::Stopped;
-            t.sock.reset();
+            close_connection(t);
             continue;        // never acknowledged us: nothing to withdraw
         }
         using enum TrackerState;
@@ -658,7 +664,7 @@ void TrackerManager::begin_shutdown() {
             case Idle:
             case Announcing:
                 if (is_http(t.address.scheme)) {
-                    t.sock.reset();             // drop any half-read reply; a fresh connection carries 'stopped'
+                    close_connection(t);        // drop any half-read reply; a fresh connection carries 'stopped'
                     t.state = Disconnected;
                 } else {
                     t.state = Connected;        // send_announce sends 'stopped', reconnecting if needed

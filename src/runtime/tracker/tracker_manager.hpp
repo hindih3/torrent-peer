@@ -92,7 +92,7 @@ private:
 
     static void open_udp_socket(TrackerSession& t, const sockaddr_in& addr);
 
-    static void open_tcp_socket(TrackerSession& t, const sockaddr_in& addr);
+    void open_tcp_socket(TrackerSession& t, const sockaddr_in& addr);
 
     static void fail_backoff(TrackerSession& t);
 
