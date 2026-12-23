@@ -130,6 +130,20 @@ namespace {
         t.ssl.reset();
         t.sock.reset();
         t.response.clear();
+        t.want = POLLOUT;     // the next connection starts by waiting for the TCP connect
+    }
+
+    // why the last OpenSSL call on 'ssl' failed: the certificate check if that
+    // was it, otherwise the first entry in OpenSSL's error queue
+    std::string tls_error(const SSL* ssl) {
+        const long verify = SSL_get_verify_result(ssl);
+        if (verify != X509_V_OK) return X509_verify_cert_error_string(verify);
+
+        const unsigned long e = ERR_get_error();
+        if (e == 0) return errno ? std::strerror(errno) : "connection closed";
+        char buf[256];
+        ERR_error_string_n(e, buf, sizeof buf);
+        return buf;
     }
 }
 
@@ -179,7 +193,7 @@ std::vector<pollfd> TrackerManager::build_fds() const {
     for (const auto& t : trackers_) {
         short events = POLLIN;
         if (is_http(t.address.scheme) && t.state == TrackerState::Connecting)
-            events = POLLOUT;
+            events = t.want;
 
         pfds.push_back({.fd = t.sock.get(), .events = events, .revents = 0});
     }
@@ -348,34 +362,66 @@ void TrackerManager::begin_connect(TrackerSession& t) {
     t.state = TrackerState::Resolving;
 }
 
-// The TCP handshake finished (or failed): check it, then send the GET.
+// The TCP connect finished (or failed): check it, run the TLS handshake for
+// HTTPS (usually over several wakeups), then send the GET.
 // Returns false only when the caller must fail_backoff.
 bool TrackerManager::finish_http_connect(TrackerSession& t, const AnnounceParams& stats) {
-    int err = 0;
-    socklen_t len = sizeof(err);
-    if (getsockopt(t.sock.get(), SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
-    if (err != 0) {
-        log(LogLevel::Debug, "connect to {}:{} failed: {}",
-            t.address.host, t.address.port, std::strerror(err));
-        return false;
-    }
-
     const auto now = std::chrono::steady_clock::now();
     const auto rtt = std::chrono::duration_cast<std::chrono::milliseconds>(now - t.connected_at);
-    log(LogLevel::Debug, "connected to tracker {}:{} over TCP ({}ms)",
-        t.address.host, t.address.port, rtt.count());
+
+    // first wakeup: the TCP connect itself is what finished. Later wakeups
+    // only happen mid-handshake, once SSL_connect has started
+    if (!t.ssl || SSL_in_before(t.ssl.get())) {
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(t.sock.get(), SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
+        if (err != 0) {
+            log(LogLevel::Debug, "connect to {}:{} failed: {}",
+                t.address.host, t.address.port, std::strerror(err));
+            return false;
+        }
+        log(LogLevel::Debug, "connected to tracker {}:{} over TCP ({}ms)",
+            t.address.host, t.address.port, rtt.count());
+    }
+
+    if (t.ssl && !SSL_is_init_finished(t.ssl.get())) {
+        ERR_clear_error();                       // SSL_get_error needs an empty queue to be reliable
+        const int rc = SSL_connect(t.ssl.get());
+        if (rc != 1) {
+            switch (SSL_get_error(t.ssl.get(), rc)) {
+                case SSL_ERROR_WANT_READ:  t.want = POLLIN;  return true;   // waiting on the server
+                case SSL_ERROR_WANT_WRITE: t.want = POLLOUT; return true;   // send buffer was full
+                default:
+                    log(LogLevel::Debug, "TLS handshake with {}:{} failed: {}",
+                        t.address.host, t.address.port, tls_error(t.ssl.get()));
+                    return false;
+            }
+        }
+        log(LogLevel::Debug, "TLS handshake with {}:{} done ({}, {}ms since connect)",
+            t.address.host, t.address.port, SSL_get_version(t.ssl.get()), rtt.count());
+    }
 
     const TrackerEvent event = pending_event(t);
     t.in_flight = event;
     const std::string request = http::build_announce(t, event, peer_id_, torrent_.info_hash,
                                                     listen_port_, stats);
 
-    // a few hundred bytes into a fresh send buffer: all of it goes, or it's a failure
-    const ssize_t n = ::send(t.sock.get(), request.data(), request.size(), MSG_NOSIGNAL);
-    if (n < 0 || static_cast<size_t>(n) != request.size()) {
-        log(LogLevel::Debug, "send announce to {}:{} failed: {}",
-            t.address.host, t.address.port, n < 0 ? std::strerror(errno) : "short write");
-        return false;
+    // a few hundred bytes into a fresh send buffer: all of it goes, or it's a failure.
+    // SSL_write follows the same rule by default: the whole request or an error
+    if (t.ssl) {
+        ERR_clear_error();
+        if (SSL_write(t.ssl.get(), request.data(), static_cast<int>(request.size())) <= 0) {
+            log(LogLevel::Debug, "send announce to {}:{} failed: {}",
+                t.address.host, t.address.port, tls_error(t.ssl.get()));
+            return false;
+        }
+    } else {
+        const ssize_t n = ::send(t.sock.get(), request.data(), request.size(), MSG_NOSIGNAL);
+        if (n < 0 || static_cast<size_t>(n) != request.size()) {
+            log(LogLevel::Debug, "send announce to {}:{} failed: {}",
+                t.address.host, t.address.port, n < 0 ? std::strerror(errno) : "short write");
+            return false;
+        }
     }
 
     t.response.clear();

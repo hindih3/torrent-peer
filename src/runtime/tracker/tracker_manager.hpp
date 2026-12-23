@@ -45,6 +45,7 @@ struct TrackerSession {
 
     UniqueFd sock;
     std::unique_ptr<SSL, SslFree> ssl;  // HTTPS only
+    short want = POLLOUT;               // HTTP(S) while Connecting: the event the TCP connect or TLS handshake waits on
     std::future<sockaddr_in> lookup;    // valid only while state == Resolving
     uint64_t connection_id = 0;
     uint32_t transaction_id = 0;
