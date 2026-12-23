@@ -435,18 +435,36 @@ bool TrackerManager::finish_http_connect(TrackerSession& t, const AnnounceParams
 // Append whatever arrived; at EOF the response is complete, so parse and apply it.
 // Returns false only when the caller must fail_backoff.
 bool TrackerManager::recv_http_response(TrackerSession& t, std::vector<Peer>& out) {
+    // keep reading until it would block: OpenSSL can hold decrypted bytes
+    // that poll() can't see, so stopping early could strand them
     while (true) {
-        const ssize_t n = ::recv(t.sock.get(), buf_.data(), buf_.size(), 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return true;   // more comes later
-            log(LogLevel::Debug, "recv from {}:{} failed: {}",
-                t.address.host, t.address.port, std::strerror(errno));
-            return false;
+        size_t n = 0;
+        if (t.ssl) {
+            ERR_clear_error();
+            const int rc = SSL_read(t.ssl.get(), buf_.data(), static_cast<int>(buf_.size()));
+            if (rc <= 0) {
+                const int e = SSL_get_error(t.ssl.get(), rc);
+                if (e == SSL_ERROR_WANT_READ)   return true;   // more comes later
+                if (e == SSL_ERROR_ZERO_RETURN) break;         // EOF: the server sent everything
+                log(LogLevel::Debug, "recv from {}:{} failed: {}",
+                    t.address.host, t.address.port, tls_error(t.ssl.get()));
+                return false;
+            }
+            n = static_cast<size_t>(rc);
+        } else {
+            const ssize_t rc = ::recv(t.sock.get(), buf_.data(), buf_.size(), 0);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return true;   // more comes later
+                log(LogLevel::Debug, "recv from {}:{} failed: {}",
+                    t.address.host, t.address.port, std::strerror(errno));
+                return false;
+            }
+            if (rc == 0) break;                           // EOF: the server sent everything
+            n = static_cast<size_t>(rc);
         }
-        if (n == 0) break;                                // EOF: the server sent everything
 
-        t.response.append(reinterpret_cast<const char*>(buf_.data()), static_cast<size_t>(n));
+        t.response.append(reinterpret_cast<const char*>(buf_.data()), n);
         if (t.response.size() > kMaxHttpResponse) {
             log(LogLevel::Debug, "{}:{} response over {} bytes, giving up",
                 t.address.host, t.address.port, kMaxHttpResponse);
