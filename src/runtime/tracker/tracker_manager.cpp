@@ -109,18 +109,22 @@ namespace {
     std::unique_ptr<SSL_CTX, SslCtxFree> create_client_context() {
         std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
         if (!ctx) {
-            throw std::runtime_error("Failed to create SSL_CTX");
+            log(LogLevel::Error, "Failed to create SSL_CTX");
+            return nullptr;
         }
 
         if (!SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION)) {
-            throw std::runtime_error("Failed to set minimum TLS version");
+            log(LogLevel::Error, "Failed to set minimum TLS version");
+            return nullptr;
         }
 
         if (!SSL_CTX_set_default_verify_paths(ctx.get())) {
-            throw std::runtime_error("Failed to load default CA paths");
+            log(LogLevel::Error, "Failed to load default CA paths");
+            return nullptr;
         }
 
         SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_options(ctx.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
 
         return ctx;
     }
