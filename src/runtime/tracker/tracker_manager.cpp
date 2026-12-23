@@ -170,9 +170,10 @@ TrackerManager::TrackerManager(const TorrentFile& torrent,
             try {
                 TrackerSession tracker;
                 tracker.address = parse_tracker_url(url);
-                if (tracker.address.scheme == TrackerScheme::Https ||
-                    tracker.address.scheme == TrackerScheme::Wss)
-                    throw std::runtime_error("HTTPS/WebSocket trackers not supported");
+                if (tracker.address.scheme == TrackerScheme::Wss)
+                    throw std::runtime_error("WebSocket tracker not supported");
+                if (ssl_ctx_ == nullptr && tracker.address.scheme == TrackerScheme::Https)
+                    throw std::runtime_error("TLS unavailable");
 
                 tracker.key = key_;
                 log(LogLevel::Debug, "added tracker {}:{}",
@@ -221,7 +222,7 @@ std::vector<Peer> TrackerManager::tick(const std::span<const pollfd> pfds, const
         using enum TrackerState;
         if (is_http(t.address.scheme)) {
             switch (t.state) {
-                case Connecting: ok = finish_http_connect(t, stats); break;  // SO_ERROR, send GET → Announcing
+                case Connecting: ok = finish_http_connect(t, stats); break;  // SO_ERROR, TLS handshake (HTTPS), send GET → Announcing
                 case Announcing: ok = recv_http_response(t, fresh); break;   // append; on EOF parse → handle_announce_reply
                 default: break;                                              // no socket in any other state
             }
@@ -442,7 +443,7 @@ bool TrackerManager::recv_http_response(TrackerSession& t, std::vector<Peer>& ou
     // keep reading until it would block: OpenSSL can hold decrypted bytes
     // that poll() can't see, so stopping early could strand them
     while (true) {
-        size_t n = 0;
+        size_t n;
         if (t.ssl) {
             ERR_clear_error();
             const int rc = SSL_read(t.ssl.get(), buf_.data(), static_cast<int>(buf_.size()));
@@ -758,6 +759,7 @@ void TrackerManager::log_unfinished() const {
     for (const auto& t : trackers_)
         if (t.state != TrackerState::Stopped)
             log(LogLevel::Info, "{}://{}:{} didn't acknowledge stopped (still {})",
-                t.address.scheme == TrackerScheme::Udp ? "udp" : "http",
+                t.address.scheme == TrackerScheme::Udp ? "udp" :
+                t.address.scheme == TrackerScheme::Https ? "https" : "http",
                 t.address.host, t.address.port, state_name(t.state));
 }

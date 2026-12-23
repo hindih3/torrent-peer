@@ -2,7 +2,7 @@
 ![CI](https://github.com/hindih3/torrent-peer/actions/workflows/ci.yml/badge.svg)
 
 **torrent-peer** is a BitTorrent client written in C++20,
-with no dependencies beyond OpenSSL for SHA-1. Works end-to-end, 
+with no dependencies beyond OpenSSL for TLS and SHA-1. Works end-to-end, 
 downloading and seeding on live swarms.
 
 ![Big Buck Bunny download](logs/gifs/demo.gif)
@@ -10,7 +10,7 @@ downloading and seeding on live swarms.
 ## Building
 
 Requires CMake 3.16+, GCC 13+ or Clang 17+ (for `std::format`), and the
-OpenSSL development headers.
+OpenSSL 3.0+ development headers.
 
 ```sh
 # Debian/Ubuntu
@@ -101,7 +101,7 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 
 * **One Session, many managers.** The bulk of the program is accessed through
   session, an orchestrator class that controls five narrowly scoped managers:
-  - `TrackerManager` UDP and HTTP tracker communication
+  - `TrackerManager` UDP and HTTP(S) tracker communication
   - `PeerManager`    peer connections / wire protocol
   - `PieceManager`   piece selection and verification
   - `BanManager`     bad-data attribution and bans
@@ -155,16 +155,18 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
   leecher in at 30 s, and the rechoke at 40 s keeps it and chokes the slowest one.
 
 
-* **Tracker state machine.** Each tracker runs its own connect/announce cycle with 
-  exponential backoff and periodic re-announce, all non-blocking inside the same 
-  loop. UDP (BEP 15) and HTTP (BEP 3) trackers share the scheduling, backoff, 
-  events and shutdown; only the exchange differs: a UDP tracker gets a connect 
-  packet and a connection ID that expires, while an HTTP tracker gets a fresh 
-  non-blocking TCP connection per announce, read until the server closes it. 
-  Announces carry live progress (`downloaded`, `uploaded`, `left`), and `completed` 
-  is sent as soon as the download finishes, but never when resuming an 
-  already-complete download. There is also a shutdown period where the client
-  attempts to send `stopped` to connected trackers for up to 5 seconds.
+* **Tracker state machine.** Each tracker runs its own connect/announce cycle with
+  exponential backoff and periodic re-announce, all non-blocking inside the same
+  loop. UDP (BEP 15) and HTTP(S) (BEP 3) trackers share the scheduling, backoff,
+  events and shutdown; only the exchange differs: a UDP tracker gets a connect
+  packet and a connection ID that expires, while an HTTP tracker gets a fresh
+  non-blocking TCP connection per announce, read until the server closes it.
+  HTTPS adds a non-blocking TLS handshake (OpenSSL, with certificate and hostname
+  verification) on top of that same connection. Announces carry live progress
+  (`downloaded`, `uploaded`, `left`), and `completed` is sent as soon as the
+  download finishes, but never when resuming an already-complete download. There
+  is also a shutdown period where the client attempts to send `stopped` to
+  connected trackers for up to 5 seconds.
 
 
 * **Layered input validation.** A given file is validated in two passes:
@@ -227,7 +229,7 @@ tools, such as `LLVMFuzzerTestOneInput`, are excluded in `.clang-tidy`.
 
 **Not supported**
 
-- HTTPS and WebSocket trackers, and web seeds; UDP (BEP 15) and plain HTTP (BEP 3) trackers only
+- WebSocket trackers and web seeds; UDP (BEP 15) and HTTP(S) (BEP 3) trackers only
 - Magnet links (BEP 9); a `.torrent` file is required
 - DHT, PEX, the fast extension (BEP 6), and the extension protocol (BEP 10)
 - Protocol encryption (MSE/PE)
