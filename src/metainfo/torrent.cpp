@@ -169,8 +169,7 @@ TorrentFile parse_torrent(const std::string& data) {
 }
 
 // For a bare info dict, such as metadata fetched from peers
-std::optional<TorrentFile> parse_info(const std::string& raw_info,
-                       const std::array<uint8_t, 20>& expected_hash) {
+std::optional<TorrentFile> parse_info(const std::string& raw_info, const std::array<uint8_t, 20>& expected_hash) {
     if (sha1(raw_info, 0, raw_info.size()) != expected_hash)
         return std::nullopt;
 
