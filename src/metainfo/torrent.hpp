@@ -43,4 +43,5 @@ std::vector<std::string> generate_pieces(const std::string& raw);
 uint64_t calculate_total_length(const TorrentFile& t);
 uint64_t piece_size(const TorrentFile& t, size_t piece_index);
 TorrentFile parse_torrent(const std::string& data);
+std::optional<TorrentFile> parse_info(const std::string& raw_info, const std::array<uint8_t, 20>& expected_hash);
 void print_torrent(const TorrentFile& t, bool flag = false);

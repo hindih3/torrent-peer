@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <iostream>
 #include <iomanip>
+#include <stdexcept>
 
 #include "parser.hpp"
 #include "core/sha1.hpp"
@@ -51,6 +52,37 @@ namespace {
                         : "file path is also used as a directory in torrent");
             }
         }
+    }
+
+    void fill_from_info(const BencodeValue::Dict& info, TorrentFile& torrent) {
+        if (auto it = info.find("length"); it != info.end())
+            torrent.length = it->second.get_int();
+
+        if (auto it = info.find("files"); it != info.end()) {
+            std::vector<FileInfo> files;
+            for (const auto& f : it->second.get_list()) {
+                FileInfo file;
+                file.length = f.get_dict().at("length").get_int();
+                for (const auto& p : f.get_dict().at("path").get_list())
+                    file.path.push_back(p.get_string());
+                files.push_back(std::move(file));
+            }
+            torrent.files = std::move(files);
+        }
+
+        torrent.name         = info.at("name").get_string();
+        torrent.piece_length = info.at("piece length").get_int();
+        torrent.pieces       = generate_pieces(info.at("pieces").get_string());
+
+        if (torrent.piece_length <= 0 || torrent.piece_length > kPieceLengthCap)
+            throw std::runtime_error("piece length out of range");
+        validate_layout(torrent);
+        torrent.total_length = calculate_total_length(torrent);
+
+        const uint64_t pl = torrent.piece_length;
+        const uint64_t expected = torrent.total_length / pl + (torrent.total_length % pl != 0);
+        if (torrent.pieces.size() != expected)
+            throw std::runtime_error("piece count doesn't match total length");
     }
 }
 
@@ -119,21 +151,6 @@ TorrentFile parse_torrent(const std::string& data) {
         for (const auto& url : it->second.get_list())
             torrent.url_list.push_back(url.get_string());
 
-    if (auto it = info.find("length"); it != info.end())
-        torrent.length = it->second.get_int();
-
-    if (auto it = info.find("files"); it != info.end()) {
-        std::vector<FileInfo> files;
-        for (const auto& f : it->second.get_list()) {
-            FileInfo file;
-            file.length = f.get_dict().at("length").get_int();
-            for (const auto& p : f.get_dict().at("path").get_list())
-                file.path.push_back(p.get_string());
-            files.push_back(std::move(file));
-        }
-        torrent.files = std::move(files);
-    }
-
     if (auto it = dict.find("comment"); it != dict.end())
         torrent.comment = it->second.get_string();
     if (auto it = dict.find("created by"); it != dict.end())
@@ -143,23 +160,28 @@ TorrentFile parse_torrent(const std::string& data) {
     if (auto it = dict.find("encoding"); it != dict.end())
         torrent.encoding = it->second.get_string();
 
-    torrent.name         = info.at("name").get_string();
-    torrent.piece_length = info.at("piece length").get_int();
-    torrent.pieces       = generate_pieces(info.at("pieces").get_string());
-
     auto [info_start, info_end] = parser.get_info_range();
     torrent.info_hash = sha1(data, info_start, info_end - info_start);
 
-    if (torrent.piece_length <= 0 || torrent.piece_length > kPieceLengthCap)
-        throw std::runtime_error("piece length out of range");
-    validate_layout(torrent);
-    torrent.total_length = calculate_total_length(torrent);
+    fill_from_info(info, torrent);
 
-    const uint64_t pl = torrent.piece_length;
-    const uint64_t expected = torrent.total_length / pl + (torrent.total_length % pl != 0);
-    if (torrent.pieces.size() != expected)
-        throw std::runtime_error("piece count doesn't match total length");
+    return torrent;
+}
 
+// For a bare info dict, such as metadata fetched from peers
+std::optional<TorrentFile> parse_info(const std::string& raw_info,
+                       const std::array<uint8_t, 20>& expected_hash) {
+    if (sha1(raw_info, 0, raw_info.size()) != expected_hash)
+        return std::nullopt;
+
+    BencodeParser parser(raw_info);
+    BencodeValue root = parser.parse();
+    if (!root.is_dict())
+        throw std::runtime_error("Info is not a dict");
+
+    TorrentFile torrent;
+    torrent.info_hash = expected_hash;
+    fill_from_info(root.get_dict(), torrent);
     return torrent;
 }
 
