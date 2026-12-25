@@ -5,6 +5,42 @@
 #include <charconv>
 #include <system_error>
 
+namespace {
+    // every level appends to the same string, so each byte is written once
+    void encode_into(const BencodeValue& value, std::string& out) {
+        if (value.is_int()) {
+            out += 'i';
+            out += std::to_string(value.get_int());
+            out += 'e';
+        } else if (value.is_string()) {
+            const auto& s = value.get_string();
+            out += std::to_string(s.size());
+            out += ':';
+            out += s;
+        } else if (value.is_list()) {
+            out += 'l';
+            for (const auto& item : value.get_list())
+                encode_into(item, out);
+            out += 'e';
+        } else {
+            out += 'd';
+            for (const auto& [key, item] : value.get_dict()) {
+                out += std::to_string(key.size());
+                out += ':';
+                out += key;
+                encode_into(item, out);
+            }
+            out += 'e';
+        }
+    }
+}
+
+std::string bencode(const BencodeValue& value) {
+    std::string out;
+    encode_into(value, out);
+    return out;
+}
+
 BencodeValue BencodeParser::parse() {
     BencodeValue value = parse_value();
 
