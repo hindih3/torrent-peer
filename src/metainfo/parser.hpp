@@ -67,4 +67,6 @@ private:
     std::string read_string();
 };
 
+std::string bencode(const BencodeValue& value);
+
 void print_value(const BencodeValue& val, std::ostream& os = std::cout, int indent = 0);
