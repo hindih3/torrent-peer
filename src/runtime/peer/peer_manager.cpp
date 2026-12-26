@@ -10,17 +10,20 @@
 
 #include "metainfo/torrent.hpp"
 #include "core/log.hpp"
+#include "metainfo/parser.hpp"
 
 namespace {
     constexpr size_t kMaxQueuedBytes = (1 << 22);  // 4 MiB
     constexpr size_t kRegularSlots   = 7;
+    constexpr uint8_t kUtMetadataId = 1;
+    constexpr int64_t kMaxMetadataSize = 16 << 20;   // 16 MiB
 
     constexpr auto   kKeepAliveInterval = std::chrono::seconds(60);
     constexpr auto   kIdleTimeout       = std::chrono::seconds(150);
 
     enum MessageId : uint8_t {
-        MsgChoke = 0, MsgUnchoke = 1, MsgInterested = 2, MsgNotInterested = 3,
-        MsgHave = 4, MsgBitfield = 5, MsgRequest = 6, MsgPiece = 7, MsgCancel = 8
+        MsgChoke = 0, MsgUnchoke = 1, MsgInterested = 2, MsgNotInterested = 3, MsgHave = 4,
+        MsgBitfield = 5, MsgRequest = 6, MsgPiece = 7, MsgCancel = 8, MsgExtended = 20
     };
 
     bool extract_message(std::vector<uint8_t>& buf, std::vector<uint8_t>& out) {
@@ -68,6 +71,15 @@ namespace {
         return build_message(id, payload);
     }
 
+    // ext_id is the receiver's number for the extension; 0 is the extended handshake
+    std::vector<uint8_t> build_extended_msg(uint8_t ext_id, const std::string& body) {
+        std::vector<uint8_t> payload;
+        payload.reserve(1 + body.size());
+        payload.push_back(ext_id);
+        payload.insert(payload.end(), body.begin(), body.end());
+        return build_message(MsgExtended, payload);
+    }
+
     // drop queued piece messages for which 'match(index, begin, length)' is true.
     // The front message stays once cursor > 0: the peer already has its first
     // bytes, so removing the rest would desync the stream
@@ -96,19 +108,33 @@ namespace {
         reserved[kExtensionProtocolByte] |= kExtensionProtocolMask;
         return reserved;
     }
+
+    std::string build_extended_handshake(uint16_t listen_port, bool want_metadata) {
+        BencodeValue::Dict m;
+        if (want_metadata)
+            m.emplace("ut_metadata", BencodeValue(int64_t{kUtMetadataId}));
+
+        BencodeValue::Dict handshake;
+        handshake.emplace("m", std::move(m));
+        handshake.emplace("p", BencodeValue(int64_t{listen_port}));
+        handshake.emplace("v", std::string("torrent-peer ") + TP_VERSION);
+        return bencode(BencodeValue(std::move(handshake)));
+    }
 }
 
 PeerManager::PeerManager(const TorrentFile& torrent, std::string peer_id,
-            uint16_t listen_port, const size_t max_peers)
+            uint16_t listen_port, const size_t max_peers, bool fetching)
     : torrent_(torrent),
       peer_id_(std::move(peer_id)),
+      port_(listen_port),
       ctx_({torrent_, peer_id_, banned_, extension_bits()}),
       inbound_(ctx_, listen_port),
       outbound_(ctx_),
       piece_count_(static_cast<uint32_t>(torrent.pieces.size())),
       max_peers_(max_peers),
       piece_frequency_(torrent.pieces.size(), 0),
-      rng_(std::random_device{}()) {
+      rng_(std::random_device{}()),
+      fetching_(fetching) {
 
     if (peer_id_.size() != 20)
         throw std::runtime_error("peer_id must be exactly 20 bytes");
@@ -415,6 +441,13 @@ void PeerManager::send_cancel(uint32_t peer_id, const BlockRequest& req) {
     send_to(peer_id, build_block_msg(MsgCancel, req));
 }
 
+void PeerManager::send_extended_handshake(uint32_t peer_id) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end() || !it->second.supports_extensions) return;
+    log(LogLevel::Trace, "peer {} -> extended handshake", peer_id);
+    enqueue(it->second, build_extended_msg(0, build_extended_handshake(port_, fetching_)));
+}
+
 void PeerManager::broadcast_have(uint32_t index) {
     std::vector<uint8_t> payload(4);
     uint32_t idx = htonl(index);
@@ -648,6 +681,42 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
             }) > 0;
             log(LogLevel::Trace, "peer {} <- cancel piece {} off {} len {}{}",
                 peer_id, index, begin, length, removed ? "" : " (no queued match)");
+            break;
+        }
+
+        case MsgExtended: {
+            if (payload_len < 1) throw std::runtime_error("bad extended");
+            const uint8_t ext_id = payload[0];
+            if (ext_id != 0) {
+                log(LogLevel::Trace, "peer {} <- extended id {} ({} bytes), ignoring",
+                    peer_id, ext_id, payload_len - 1);
+                break;
+            }
+
+            // throws on malformed bencode, which drops the peer
+            const std::string raw(reinterpret_cast<const char*>(payload + 1), payload_len - 1);
+            BencodeParser parser(raw);
+            const BencodeValue hs = parser.parse();
+            if (!hs.is_dict()) throw std::runtime_error("extended handshake is not a dict");
+            const auto& dict = hs.get_dict();
+
+            // m is additive: a later handshake only lists what changed, so a missing
+            // key keeps its old value and only an explicit 0 disables
+            if (auto m = dict.find("m"); m != dict.end() && m->second.is_dict()) {
+                const auto& exts = m->second.get_dict();
+                if (auto ut = exts.find("ut_metadata"); ut != exts.end() && ut->second.is_int()) {
+                    const int64_t v = ut->second.get_int();
+                    c.ut_metadata_id = (v > 0 && v <= 255) ? static_cast<uint8_t>(v) : 0;
+                }
+            }
+            if (auto size = dict.find("metadata_size"); size != dict.end() && size->second.is_int()) {
+                const int64_t v = size->second.get_int();
+                if (v > 0 && v <= kMaxMetadataSize)
+                    c.metadata_size = static_cast<uint32_t>(v);
+            }
+
+            log(LogLevel::Debug, "peer {} <- extended handshake: ut_metadata={} metadata_size={}",
+                peer_id, c.ut_metadata_id, c.metadata_size);
             break;
         }
 

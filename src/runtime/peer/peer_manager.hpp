@@ -46,6 +46,9 @@ struct PeerConnection {
     bool snubbed         = false;
     bool supports_extensions = false;
 
+    uint8_t  ut_metadata_id = 0;   // the ID a peer wants ut_metadata on; 0 = not supported
+    uint32_t metadata_size  = 0;   // 0 = not advertised
+
     uint64_t bytes_down  = 0;  // bytes downloaded from the peer
     uint64_t bytes_up    = 0;  // bytes downloaded to the peer
     uint64_t round_down  = 0;
@@ -63,7 +66,7 @@ struct PeerConnection {
 class PeerManager {
 public:
     PeerManager(const TorrentFile& torrent, std::string peer_id,
-                uint16_t listen_port, size_t max_peers);
+                uint16_t listen_port, size_t max_peers, bool fetching = false);
 
     PeerManager(const PeerManager&)            = delete;
     PeerManager& operator=(const PeerManager&) = delete;
@@ -85,7 +88,7 @@ public:
     void send_piece(uint32_t peer_id, uint32_t index, uint32_t begin,
                     const std::vector<uint8_t>& data);              // 7
     void send_cancel(uint32_t peer_id, const BlockRequest& req);    // 8
-
+    void send_extended_handshake(uint32_t peer_id);                 // 20
     void broadcast_have(uint32_t index);
 
     // drop every connection from 'host' and refuse it from now on, inbound
@@ -117,6 +120,7 @@ private:
 
     const TorrentFile& torrent_;
     std::string        peer_id_;
+    uint16_t           port_;
     HandshakeContext   ctx_;
     Inbound            inbound_;
     Outbound           outbound_;
@@ -134,6 +138,7 @@ private:
     size_t outbound_len_ = 0;
     size_t conns_at_     = 0;
     bool am_seeding_ = false;
+    bool fetching_;
 
     size_t      free_slots() const;
     uint32_t    promote(CompletedHandshake hs, std::vector<PeerEvent>& out);
