@@ -573,6 +573,11 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
             break;
 
         case MsgHave: {
+            if (fetching_) {
+                log(LogLevel::Trace, "peer {} <- ingored have (fetching phase)", peer_id);
+                break;
+            }
+
             if (payload_len != 4) throw std::runtime_error("bad have");
             uint32_t index;
             std::memcpy(&index, payload, 4);
@@ -590,6 +595,11 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
         }
 
         case MsgBitfield: {
+            if (fetching_) {
+                log(LogLevel::Trace, "peer {} <- ingored bitfield (fetching phase)", peer_id);
+                break;
+            }
+
             if (c.got_bitfield) break; // dropping the peer would be valid, but this
             c.got_bitfield = true;     // lenient implementation simply ignores it
 
