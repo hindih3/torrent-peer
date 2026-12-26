@@ -448,6 +448,32 @@ void PeerManager::send_extended_handshake(uint32_t peer_id) {
     enqueue(it->second, build_extended_msg(0, build_extended_handshake(port_, fetching_)));
 }
 
+void PeerManager::send_metadata_request(uint32_t peer_id, uint32_t index) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end() || it->second.ut_metadata_id == 0) return;
+    auto& peer = it->second;
+
+    auto body = bencode(BencodeValue(BencodeValue::Dict{
+        {"msg_type", BencodeValue(int64_t{0})},
+        {"piece",    BencodeValue(int64_t{index})},
+    }));
+    log(LogLevel::Trace, "peer {} -> metadata request (chunk {})", peer_id, index);
+    enqueue(peer, build_extended_msg(peer.ut_metadata_id, body));
+}
+
+// sent automatically for incoming requests
+void PeerManager::send_metadata_reject(uint32_t peer_id, uint32_t index) {
+    auto it = conns_.find(peer_id);
+    if (it == conns_.end() || it->second.ut_metadata_id == 0) return;
+    auto& peer = it->second;
+
+    auto body = bencode(BencodeValue(BencodeValue::Dict{
+        {"msg_type", BencodeValue(int64_t{2})},
+        {"piece",    BencodeValue(int64_t{index})},
+    }));
+    enqueue(peer, build_extended_msg(peer.ut_metadata_id, body));
+}
+
 void PeerManager::broadcast_have(uint32_t index) {
     std::vector<uint8_t> payload(4);
     uint32_t idx = htonl(index);
@@ -698,6 +724,10 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
             if (payload_len < 1) throw std::runtime_error("bad extended");
             const uint8_t ext_id = payload[0];
             if (ext_id != 0) {
+                if (ext_id == kUtMetadataId && fetching_) {
+                    handle_metadata_message(peer_id, payload + 1, payload_len - 1, out);
+                    break;
+                }
                 log(LogLevel::Trace, "peer {} <- extended id {} ({} bytes), ignoring",
                     peer_id, ext_id, payload_len - 1);
                 break;
@@ -734,6 +764,57 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
             log(LogLevel::Trace, "peer {} <- unknown msg id {} ({} byte payload)",
                 peer_id, id, payload_len);
             break;   // unknown
+    }
+}
+
+// ut_metadata message: a bencoded dict, followed by the chunk bytes for data
+// messages. Only the wire format is checked here; whether the chunk was asked
+// for, and whether its length is right, is the fetcher's call.
+void PeerManager::handle_metadata_message(uint32_t peer_id, const uint8_t* body, size_t len,
+                                          std::vector<PeerEvent>& out) {
+    const std::string raw(reinterpret_cast<const char*>(body), len);
+    BencodeParser parser(raw);
+    auto [msg, dict_end] = parser.parse_prefix();     // the chunk bytes start at dict_end
+
+    if (!msg.is_dict()) throw std::runtime_error("bad ut_metadata message");
+    const auto& d = msg.get_dict();
+    const auto type  = d.find("msg_type");
+    const auto piece = d.find("piece");
+    if (type == d.end() || piece == d.end() || !type->second.is_int() || !piece->second.is_int())
+        throw std::runtime_error("bad ut_metadata message");
+
+    const int64_t index = piece->second.get_int();
+    if (index < 0 || index >= kMaxMetadataSize / kMetadataChunk)    // at most 1024 chunks
+        throw std::runtime_error("ut_metadata piece out of range");
+    const auto idx = static_cast<uint32_t>(index);
+
+    switch (type->second.get_int()) {
+        case 0:     // a request: there's nothing to give while we're fetching it ourselves
+            log(LogLevel::Trace, "peer {} <- metadata request (chunk {}), rejecting", peer_id, idx);
+            send_metadata_reject(peer_id, idx);
+            break;
+        case 1: {
+            const auto chunk_start = raw.begin() + static_cast<std::ptrdiff_t>(dict_end);
+            log(LogLevel::Trace, "peer {} <- metadata chunk {} ({} bytes)",
+                peer_id, idx, raw.end() - chunk_start);
+            out.push_back({
+                .type    = PeerEvent::MetadataPiece,
+                .peer_id = peer_id,
+                .block   = {.piece_index = idx, .offset = 0,
+                            .data = std::vector<uint8_t>(chunk_start, raw.end())}
+            });
+            break;
+        }
+        case 2:
+            log(LogLevel::Trace, "peer {} <- metadata reject (chunk {})", peer_id, idx);
+            out.push_back({
+                .type    = PeerEvent::MetadataReject,
+                .peer_id = peer_id,
+                .block   = {.piece_index = idx, .offset = 0, .data = {}}
+            });
+            break;
+        default:    // unknown msg_type: BEP 9 says to ignore it
+            break;
     }
 }
 
