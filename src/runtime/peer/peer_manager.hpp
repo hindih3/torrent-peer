@@ -44,6 +44,7 @@ struct PeerConnection {
     bool peer_interested = false;
     bool got_bitfield    = false;
     bool snubbed         = false;
+    bool supports_extensions = false;
 
     uint64_t bytes_down  = 0;  // bytes downloaded from the peer
     uint64_t bytes_up    = 0;  // bytes downloaded to the peer
@@ -135,7 +136,7 @@ private:
     bool am_seeding_ = false;
 
     size_t      free_slots() const;
-    uint32_t    promote(UniqueFd sock, const Peer& peer, std::vector<PeerEvent>& out);
+    uint32_t    promote(CompletedHandshake hs, std::vector<PeerEvent>& out);
     void        send_to(uint32_t peer_id, std::vector<uint8_t> msg);
     static void enqueue(PeerConnection& c, std::vector<uint8_t> msg);
 

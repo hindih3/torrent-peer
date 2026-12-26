@@ -73,7 +73,11 @@ std::vector<CompletedHandshake> Inbound::advance(const std::span<const pollfd> f
         if (r == HandshakeResult::Keep)
             still_pending.push_back(std::move(p));
         else if (r == HandshakeResult::Complete)
-            done.push_back({std::move(p.sock), std::move(p.peer)});
+            done.push_back({
+                .sock = std::move(p.sock),
+                .peer = std::move(p.peer),
+                .reserved = reserved_bytes(p.buffer)
+            });
         // Drop: p stays in the old pending_ and closes when it's replaced below.
     }
     pending_ = std::move(still_pending);
