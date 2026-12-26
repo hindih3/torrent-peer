@@ -41,13 +41,16 @@ std::string bencode(const BencodeValue& value) {
     return out;
 }
 
-BencodeValue BencodeParser::parse() {
+std::pair<BencodeValue, size_t> BencodeParser::parse_prefix() {
     BencodeValue value = parse_value();
+    return {std::move(value), pos_};
+}
 
-    if (pos_ != data_.size())
+BencodeValue BencodeParser::parse() {
+    auto [value, end] = parse_prefix();
+    if (end != data_.size())
         throw std::runtime_error("Invalid extra data");
-
-    return value;
+    return std::move(value);
 }
 
 BencodeValue BencodeParser::parse_value() {

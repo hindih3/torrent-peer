@@ -45,6 +45,7 @@ public:
     explicit BencodeParser(const std::string& input) : data_(input) {}
     BencodeParser(std::string&&) = delete;
 
+    std::pair<BencodeValue, size_t> parse_prefix();
     BencodeValue parse();
     [[nodiscard]] std::pair<size_t, size_t> get_info_range() const;
 
