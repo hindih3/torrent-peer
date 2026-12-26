@@ -22,10 +22,14 @@
 #include "inbound.hpp"
 #include "outbound.hpp"
 
+// BEP 9 splits the info dict into chunks of this size; only the last is shorter
+inline constexpr uint32_t kMetadataChunk = 16384;
+
 struct PeerEvent {
-    enum Type { Choke, Unchoke, Piece, Dropped, Request, Joined } type;
+    enum Type { Choke, Unchoke, Piece, Dropped, Request, Joined, MetadataPiece, MetadataReject } type;
     uint32_t     peer_id;
-    Block        block;    // valid when type == Piece
+    Block        block;    // valid when type == Piece; for Metadata*, piece_index is the chunk
+                           // and data holds the chunk bytes (MetadataPiece only)
     BlockRequest req{};    // valid when type == Request
     std::vector<BlockRequest> released{};   // valid when type == Choked or Dropped
 };
@@ -89,6 +93,9 @@ public:
                     const std::vector<uint8_t>& data);              // 7
     void send_cancel(uint32_t peer_id, const BlockRequest& req);    // 8
     void send_extended_handshake(uint32_t peer_id);                 // 20
+    void send_metadata_request(uint32_t peer_id, uint32_t index);   // 20
+    void send_metadata_reject(uint32_t peer_id, uint32_t index);    // 20
+
     void broadcast_have(uint32_t index);
 
     // drop every connection from 'host' and refuse it from now on, inbound
@@ -147,6 +154,9 @@ private:
 
     void handle_message(uint32_t peer_id, const std::vector<uint8_t>& msg,
                         std::vector<PeerEvent>& out);
+
+    void handle_metadata_message(uint32_t peer_id, const uint8_t* body, size_t len,
+                                 std::vector<PeerEvent>& out);
 
     void apply_availability(const Bitfield& bf, int delta);
 

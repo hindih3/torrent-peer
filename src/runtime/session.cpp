@@ -191,6 +191,10 @@ void Session::dispatch(const PeerEvent& ev) {
         case PeerEvent::Dropped: pieces_.release(ev.released, ev.peer_id); break;
 
         case PeerEvent::Unchoke: break;
+
+        // only a fetch-mode PeerManager emits these
+        case PeerEvent::MetadataPiece:
+        case PeerEvent::MetadataReject: break;
     }
 }
 
