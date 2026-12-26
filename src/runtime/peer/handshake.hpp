@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -18,17 +19,27 @@
 inline constexpr size_t kHandshakeSize = 68;
 inline constexpr auto   kHandshakeTimeout = std::chrono::seconds(15);
 
+// BEP 10 extension protocol: bit 20 counting from the right of the reserved bytes
+inline constexpr size_t  kExtensionProtocolByte = 5;
+inline constexpr uint8_t kExtensionProtocolMask = 0x10;
+
+inline bool supports_extension_protocol(const std::array<uint8_t, 8>& reserved) {
+    return reserved[kExtensionProtocolByte] & kExtensionProtocolMask;
+}
+
 enum class HandshakeResult { Keep, Drop, Complete };
 
 struct HandshakeContext {
     const TorrentFile& torrent;
     const std::string& peer_id;
     const std::unordered_set<std::string>& banned;
+    std::array<uint8_t, 8> reserved{};
 };
 
 struct CompletedHandshake {
     UniqueFd sock;
     Peer peer;
+    std::array<uint8_t, 8> reserved{};
 };
 
 inline std::vector<uint8_t> build_handshake(const HandshakeContext& ctx) {
@@ -39,11 +50,17 @@ inline std::vector<uint8_t> build_handshake(const HandshakeContext& ctx) {
 
     handshake[0] = 19;
     memcpy(handshake.data() + 1,  "BitTorrent protocol", 19);
-    memset(handshake.data() + 20, 0, 8);
+    memcpy(handshake.data() + 20, ctx.reserved.data(), 8);
     memcpy(handshake.data() + 28, ctx.torrent.info_hash.data(), 20);
     memcpy(handshake.data() + 48, ctx.peer_id.data(), 20);
 
     return handshake;
+}
+
+inline std::array<uint8_t, 8> reserved_bytes(const std::array<uint8_t, kHandshakeSize>& hs) {
+    std::array<uint8_t, 8> reserved{};
+    std::copy_n(hs.begin() + 20, 8, reserved.begin());
+    return reserved;
 }
 
 // recv() is capped at exactly what is missing so that anything the peer

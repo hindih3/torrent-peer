@@ -90,13 +90,19 @@ namespace {
         }
         return removed;
     }
+
+    std::array<uint8_t, 8> extension_bits() {
+        std::array<uint8_t, 8> reserved{};
+        reserved[kExtensionProtocolByte] |= kExtensionProtocolMask;
+        return reserved;
+    }
 }
 
 PeerManager::PeerManager(const TorrentFile& torrent, std::string peer_id,
             uint16_t listen_port, const size_t max_peers)
     : torrent_(torrent),
       peer_id_(std::move(peer_id)),
-      ctx_({torrent_, peer_id_, banned_}),
+      ctx_({torrent_, peer_id_, banned_, extension_bits()}),
       inbound_(ctx_, listen_port),
       outbound_(ctx_),
       piece_count_(static_cast<uint32_t>(torrent.pieces.size())),
@@ -149,15 +155,15 @@ std::vector<PeerEvent> PeerManager::handle_events(const std::span<pollfd> pfds) 
     const auto in = pfds.subspan(inbound_at_, inbound_len_);
 
     // 1a. Inbound handshakes: promote each one that verified, then queue ours.
-    for (auto&[sock, peer] : inbound_.advance(in)) {
-        const uint32_t id = promote(std::move(sock), peer, events);
+    for (auto& hs : inbound_.advance(in)) {
+        const uint32_t id = promote(std::move(hs), events);
         enqueue(conns_.at(id), build_handshake(ctx_));
     }
 
     // 1b. Outbound handshakes: promote each one that verified. Ours already went out.
     const auto out = pfds.subspan(outbound_at_, outbound_len_);
-    for (auto& [sock, peer] : outbound_.advance(out))
-        promote(std::move(sock), peer, events);
+    for (auto& hs : outbound_.advance(out))
+        promote(std::move(hs), events);
 
     // 2. Established peers, walked via the ids_ snapshot from build_fds().
     //    Peers promoted in step 1 aren't in ids_, so they're skipped this
@@ -457,16 +463,17 @@ size_t PeerManager::free_slots() const {
     return used < max_peers_ ? max_peers_ - used : 0;
 }
 
-uint32_t PeerManager::promote(UniqueFd sock, const Peer& peer, std::vector<PeerEvent>& out) {
+uint32_t PeerManager::promote(CompletedHandshake hs, std::vector<PeerEvent>& out) {
     PeerConnection c;
     c.id         = next_id_++;
-    c.sock       = std::move(sock);
-    c.peer       = peer;
+    c.sock       = std::move(hs.sock);
+    c.peer       = std::move(hs.peer);
     c.has_pieces = Bitfield(piece_count_);
 
     auto now = std::chrono::steady_clock::now();
     c.last_sent     = now;
     c.last_received = now;
+    c.supports_extensions = supports_extension_protocol(hs.reserved);
 
     const uint32_t id = c.id;
     conns_.emplace(id, std::move(c));
