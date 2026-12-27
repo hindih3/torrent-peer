@@ -213,6 +213,11 @@ void Session::start_download() {
         log(LogLevel::Debug, "recheck: {}/{}", pieces.completed(), pieces.total());
     }
 
+    // carried-over peers get their fetch-phase bitfields and haves applied;
+    // a no-op for a .torrent session. download_ is set, so Dropped is safe
+    for (const auto& ev : peers_.attach_metadata())
+        dispatch(ev);
+
     completed_ = pieces.is_complete();
     if (completed_) {
         log(LogLevel::Info, "all pieces already on disk | seeding");
