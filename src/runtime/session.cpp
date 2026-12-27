@@ -13,6 +13,11 @@ namespace {
     constexpr size_t kPipelineDepth = 32; // requests in flight per peer
     constexpr auto kRequestTimeout = std::chrono::seconds(15); // before a block goes back in the pool
 
+    // announced as 'left' while fetching: the real size is in the info dict we
+    // don't have yet, and 0 would announce us as a seeder, which may leave
+    // seeders out of the peer lists we get back
+    constexpr uint64_t kFetchLeft = 67;
+
     constexpr auto   kRechokeInterval    = std::chrono::seconds(10);
     constexpr auto   kOptimisticInterval = std::chrono::seconds(30);
 
@@ -79,6 +84,41 @@ void Session::greet(uint32_t id) {
         peers_.send_interested(id);
 }
 
+void Session::poll_once() {
+    // peers first, trackers after.
+    auto pfds = peers_.build_fds();
+    const size_t tracker_base = pfds.size();
+    if (use_trackers_) {
+        auto tfds = trackers_.build_fds();
+        pfds.insert(pfds.end(), tfds.begin(), tfds.end());
+    }
+
+    // Sleep until a socket has something, or the next tracker timer is due.
+    auto wait = std::chrono::milliseconds(1000);
+    if (use_trackers_) wait = std::min(wait, trackers_.until_next_action());
+    if (poll(pfds.data(), pfds.size(), static_cast<int>(wait.count())) < 0) {
+        if (errno == EINTR) return;
+        throw_errno("poll");
+    }
+
+    std::span<pollfd> all(pfds);
+    for (const auto& ev : peers_.handle_events(all.first(tracker_base)))
+        dispatch(ev);
+    if (use_trackers_) {
+        const AnnounceParams stats = {
+            .downloaded = downloaded_,
+            .uploaded = uploaded_,
+            .left = fetching() ? kFetchLeft : download_->pieces.bytes_left()
+        };
+        auto fresh = trackers_.tick(all.subspan(tracker_base), stats);
+        if (!fresh.empty()) peers_.add_peers(std::move(fresh));
+    }
+}
+
+void Session::fetch(const std::atomic<bool>& shutdown) {
+
+}
+
 void Session::run(const std::atomic<bool>& shutdown) {
     const auto started = std::chrono::steady_clock::now();
     auto last_report     = started;
@@ -89,35 +129,7 @@ void Session::run(const std::atomic<bool>& shutdown) {
     uint64_t last_up   = uploaded_;
 
     while (!shutdown.load()) {
-        // One pollfd list: peers first, trackers after.
-        auto pfds = peers_.build_fds();
-        const size_t tracker_base = pfds.size();
-        if (use_trackers_) {
-            auto tfds = trackers_.build_fds();
-            pfds.insert(pfds.end(), tfds.begin(), tfds.end());
-        }
-
-        // Sleep until a socket has something, or the next tracker timer is due.
-        auto wait = std::chrono::milliseconds(1000);
-        if (use_trackers_) wait = std::min(wait, trackers_.until_next_action());
-        if (poll(pfds.data(), pfds.size(), static_cast<int>(wait.count())) < 0) {
-            if (errno == EINTR) continue;
-            throw_errno("poll");
-        }
-
-        std::span<pollfd> all(pfds);
-        for (const auto& ev : peers_.handle_events(all.first(tracker_base)))
-            dispatch(ev);
-        if (use_trackers_) {
-            const AnnounceParams stats = {
-                .downloaded = downloaded_,
-                .uploaded = uploaded_,
-                .left = download_->pieces.bytes_left()
-            };
-            auto fresh = trackers_.tick(all.subspan(tracker_base), stats);
-            if (!fresh.empty()) peers_.add_peers(std::move(fresh));
-        }
-
+        poll_once();
         const auto cutoff = std::chrono::steady_clock::now() - kRequestTimeout;
         for (auto& [id, c] : peers_.connections()) {
             const auto stale = take_stale(c.pending, cutoff);

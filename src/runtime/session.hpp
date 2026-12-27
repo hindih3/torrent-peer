@@ -21,10 +21,12 @@ public:
         std::filesystem::path download_dir, size_t max_peers,
         uint16_t listen_port, PickStrategy strategy, bool use_trackers);
 
+    void fetch(const std::atomic<bool>& shutdown);
     void run(const std::atomic<bool>& shutdown);
 
 private:
     void greet(uint32_t peer_id);
+    void poll_once();
     void start_download();
     void dispatch(const PeerEvent& ev);
     void on_piece(const PeerEvent& ev);
