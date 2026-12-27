@@ -20,37 +20,46 @@ namespace {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - t).count();
     }
+
+    TorrentFile make_partial(const MagnetLink& link) {
+        TorrentFile partial;
+
+        partial.info_hash = link.info_hash;
+        if (link.display_name) {
+            partial.name = *link.display_name;
+        }
+        for (const auto& url : link.trackers)
+            partial.announce_list.push_back({url});
+        return partial;
+    }
 }
 
 Session::Session(TorrentFile torrent, std::vector<Peer> initial_peers,
-                 const std::filesystem::path& download_dir, size_t max_peers,
+                 std::filesystem::path download_dir, size_t max_peers,
                  uint16_t listen_port, PickStrategy strategy, bool use_trackers)
     : torrent_(std::move(torrent)),
       peer_id_(generate_peer_id()),
-      download_(std::in_place, torrent_, download_dir, strategy),
       peers_(torrent_, peer_id_, listen_port, max_peers),
       trackers_(torrent_, peer_id_, listen_port),
+      download_dir_(std::move(download_dir)),
+      strategy_(strategy),
       use_trackers_(use_trackers)
 {
-    auto& disk   = download_->disk;
-    auto& pieces = download_->pieces;
+    start_download();
+    peers_.add_peers(std::move(initial_peers));
+}
 
-    if (const auto resumed = disk.load_resume()) {
-        pieces.adopt(*resumed);
-        log(LogLevel::Info, "fast resume: {}/{} pieces restored, skipping recheck",
-            pieces.completed(), pieces.total());
-    } else {
-        for (uint32_t i = 0; i < pieces.total(); ++i)
-            pieces.recheck(i, disk.read_block(i, 0, piece_size(torrent_, i)));
-        log(LogLevel::Debug, "recheck: {}/{}", pieces.completed(), pieces.total());
-    }
-
-    completed_ = pieces.is_complete();
-    if (completed_) {
-        log(LogLevel::Info, "all pieces already on disk | seeding");
-        peers_.set_seeding();
-    }
-
+Session::Session(const MagnetLink& magnet, std::vector<Peer> initial_peers,
+        std::filesystem::path download_dir, size_t max_peers,
+        uint16_t listen_port, PickStrategy strategy, bool use_trackers)
+    : torrent_(make_partial(magnet)),
+      peer_id_(generate_peer_id()),
+      peers_(torrent_, peer_id_, listen_port, max_peers),
+      trackers_(torrent_, peer_id_, listen_port),
+      download_dir_(std::move(download_dir)),
+      strategy_(strategy),
+      use_trackers_(use_trackers)
+{
     peers_.add_peers(std::move(initial_peers));
 }
 
@@ -180,6 +189,29 @@ void Session::run(const std::atomic<bool>& shutdown) {
     log(LogLevel::Info, "stopped after {:.1f} s ({}/{} pieces)",
         static_cast<double>(ms_since(started)) / 1000.0,
         download_->pieces.completed(), download_->pieces.total());
+}
+
+void Session::start_download() {
+    download_.emplace(torrent_, download_dir_, strategy_);
+
+    auto& disk   = download_->disk;
+    auto& pieces = download_->pieces;
+
+    if (const auto resumed = disk.load_resume()) {
+        pieces.adopt(*resumed);
+        log(LogLevel::Info, "fast resume: {}/{} pieces restored, skipping recheck",
+            pieces.completed(), pieces.total());
+    } else {
+        for (uint32_t i = 0; i < pieces.total(); ++i)
+            pieces.recheck(i, disk.read_block(i, 0, piece_size(torrent_, i)));
+        log(LogLevel::Debug, "recheck: {}/{}", pieces.completed(), pieces.total());
+    }
+
+    completed_ = pieces.is_complete();
+    if (completed_) {
+        log(LogLevel::Info, "all pieces already on disk | seeding");
+        peers_.set_seeding();
+    }
 }
 
 void Session::dispatch(const PeerEvent& ev) {
