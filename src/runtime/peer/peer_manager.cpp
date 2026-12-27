@@ -628,7 +628,7 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
         case MsgInterested:
             log(LogLevel::Trace, "peer {} <- interested", peer_id);
             c.peer_interested = true;
-            if (c.am_choking && open_slot()) {
+            if (c.am_choking && !fetching_ && open_slot()) {
                 log(LogLevel::Debug, "peer {} interested and a slot is free; unchoking", peer_id);
                 send_unchoke(peer_id);
             }
