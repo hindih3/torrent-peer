@@ -111,9 +111,10 @@ namespace {
     }
 
     std::string build_extended_handshake(uint16_t listen_port, bool want_metadata) {
+        // always listed: 'm' is additive, so leaving a key out changes nothing
+        // on the peer's side, while an ID of 0 tells it we no longer speak it
         BencodeValue::Dict m;
-        if (want_metadata)
-            m.emplace("ut_metadata", BencodeValue(int64_t{kUtMetadataId}));
+        m.emplace("ut_metadata", BencodeValue(int64_t{want_metadata ? kUtMetadataId : 0}));
 
         BencodeValue::Dict handshake;
         handshake.emplace("m", std::move(m));
