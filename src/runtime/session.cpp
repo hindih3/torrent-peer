@@ -10,6 +10,9 @@
 
 namespace {
     constexpr size_t kPipelineDepth = 32; // requests in flight per peer
+    // metadata chunks in flight from the source: libtorrent rejects requests
+    // past its own limit, and a reject costs us the source
+    constexpr uint32_t kMetadataWindow = 8;
     constexpr auto kRequestTimeout = std::chrono::seconds(15); // before a block goes back in the pool
 
     // announced as 'left' while fetching: the real size is in the info dict we
@@ -113,6 +116,38 @@ void Session::poll_once() {
         auto fresh = trackers_.tick(all.subspan(tracker_base), stats);
         if (!fresh.empty()) peers_.add_peers(std::move(fresh));
     }
+}
+
+// Picks the peer to fetch the info dict from and sends it the first window of
+// requests. Only peers that advertised ut_metadata and a size qualify; one that
+// already sent a bitfield or a have knows the piece count, so it provably has
+// the dict and is taken over the rest.
+void Session::pick_source() {
+    auto& f = *fetch_;
+
+    const PeerConnection* pick = nullptr;
+    for (const auto& c : peers_.connections() | std::views::values) {
+        if (c.ut_metadata_id == 0 || c.metadata_size == 0 || f.tried.contains(c.id))
+            continue;
+        if (!c.early_bitfield.empty() || !c.early_haves.empty()) {
+            pick = &c;
+            break;
+        }
+        if (!pick) pick = &c;   // keep looking for a peer that provably has it
+    }
+    if (!pick) return;   // none yet: the fetch loop asks again after the next poll
+
+    f.tried.insert(pick->id);
+    f.chunks.emplace(pick->metadata_size);
+    f.source = pick->id;
+    f.next   = 0;
+    f.last_progress = std::chrono::steady_clock::now();
+    log(LogLevel::Info, "fetching metadata ({} bytes, {} chunks) from peer {}",
+        pick->metadata_size, f.chunks->chunk_count(), pick->id);
+
+    const uint32_t first = std::min(kMetadataWindow, f.chunks->chunk_count());
+    while (f.next < first)
+        peers_.send_metadata_request(f.source, f.next++);
 }
 
 void Session::fetch(const std::atomic<bool>& shutdown) {
