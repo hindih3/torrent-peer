@@ -14,6 +14,7 @@
 #include <ranges>
 
 #include "metainfo/torrent.hpp"
+#include "metainfo/metadata_assembler.hpp"
 #include "core/unique_fd.hpp"
 #include "core/bitfield.hpp"
 #include "core/types.hpp"
@@ -21,9 +22,6 @@
 
 #include "inbound.hpp"
 #include "outbound.hpp"
-
-// BEP 9 splits the info dict into chunks of this size; only the last is shorter
-inline constexpr uint32_t kMetadataChunk = 16384;
 
 struct PeerEvent {
     enum Type { Choke, Unchoke, Piece, Dropped, Request, Joined, MetadataPiece, MetadataReject } type;

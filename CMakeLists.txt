@@ -35,6 +35,7 @@ add_library(torrent_peer_lib STATIC
         src/metainfo/parser.cpp
         src/metainfo/torrent.cpp
         src/metainfo/magnet.cpp
+        src/metainfo/metadata_assembler.cpp
         src/runtime/session.cpp
         src/runtime/ban/ban_manager.cpp
         src/runtime/disk/disk_manager.cpp
