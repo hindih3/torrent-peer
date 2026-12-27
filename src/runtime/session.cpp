@@ -232,11 +232,13 @@ void Session::dispatch(const PeerEvent& ev) {
                 bans_.on_join(ev.peer_id, it->second.peer.host);
             greet(ev.peer_id);
             break;
-        case PeerEvent::Piece:   on_piece(ev);      break;
-        case PeerEvent::Request: on_request(ev);    break;
+        case PeerEvent::Piece:   on_piece(ev); break;
+        case PeerEvent::Request: if (!fetching()) on_request(ev); break;
 
         case PeerEvent::Choke:
-        case PeerEvent::Dropped: download_->pieces.release(ev.released, ev.peer_id); break;
+        case PeerEvent::Dropped:
+            if (!fetching()) download_->pieces.release(ev.released, ev.peer_id);
+            break;
 
         case PeerEvent::Unchoke:
 
