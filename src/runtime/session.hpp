@@ -2,6 +2,8 @@
 #include <atomic>
 #include <optional>
 #include <string_view>
+#include <unordered_set>
+#include <chrono>
 
 #include "piece/piece_manager.hpp"
 #include "peer/peer_manager.hpp"
@@ -9,6 +11,7 @@
 #include "tracker/tracker_manager.hpp"
 #include "ban/ban_manager.hpp"
 #include "metainfo/magnet.hpp"
+#include "metainfo/metadata_assembler.hpp"
 #include "metainfo/torrent.hpp"
 
 class Session {
@@ -36,6 +39,19 @@ private:
 
     bool fetching() const { return !download_.has_value(); }
 
+    // source and next have no '= 0': pick_source() sets both whenever it sets
+    // chunks, and they're meaningless without it. A default member initializer
+    // here would also make clang reject fetch_(std::in_place): a nested class's
+    // initializers aren't parsed until Session is complete, so clang decides too
+    // early that Fetch isn't default-constructible.
+    struct Fetch {
+        std::optional<MetadataAssembler> chunks;   // empty: no source right now
+        uint32_t source;   // valid only while chunks is set
+        uint32_t next;     // next chunk index to request
+        std::chrono::steady_clock::time_point last_progress;
+        std::unordered_set<uint32_t> tried;
+    };
+
     struct Download {
         Download(const TorrentFile& torrent, const std::filesystem::path& download_dir,
                  PickStrategy strategy)
@@ -48,7 +64,10 @@ private:
     TorrentFile torrent_;
     const std::string peer_id_;
 
+    // both states cannot exist at once: Session is either fetching or downloading.
+    std::optional<Fetch> fetch_;       // set until the info dict is known
     std::optional<Download> download_;  // empty until the info dict is known
+
     PeerManager peers_;
     TrackerManager trackers_;
     BanManager bans_;
