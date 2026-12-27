@@ -41,6 +41,8 @@ struct PeerConnection {
     Peer peer;
     Bitfield has_pieces;
     std::vector<PendingRequest> pending;
+    std::vector<uint8_t>  early_bitfield;   // raw, until piece_count_ is known
+    std::vector<uint32_t> early_haves;
 
     bool am_choking      = true;
     bool am_interested   = false;
