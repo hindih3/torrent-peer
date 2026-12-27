@@ -54,7 +54,7 @@ Session::Session(const MagnetLink& magnet, std::vector<Peer> initial_peers,
         uint16_t listen_port, PickStrategy strategy, bool use_trackers)
     : torrent_(make_partial(magnet)),
       peer_id_(generate_peer_id()),
-      peers_(torrent_, peer_id_, listen_port, max_peers),
+      peers_(torrent_, peer_id_, listen_port, max_peers, /*fetching=*/true),
       trackers_(torrent_, peer_id_, listen_port),
       download_dir_(std::move(download_dir)),
       strategy_(strategy),
@@ -64,6 +64,12 @@ Session::Session(const MagnetLink& magnet, std::vector<Peer> initial_peers,
 }
 
 void Session::greet(uint32_t id) {
+    if (fetching()) {
+        log(LogLevel::Debug, "greet peer {} (fetching phase)", id);
+        peers_.send_extended_handshake(id);
+        return;
+    }
+
     auto bf = download_->pieces.have_bitfield();
     log(LogLevel::Debug, "greet peer {} ({}/{} pieces)",
         id, download_->pieces.completed(), download_->pieces.total());
@@ -227,7 +233,7 @@ void Session::dispatch(const PeerEvent& ev) {
         case PeerEvent::Choke:
         case PeerEvent::Dropped: download_->pieces.release(ev.released, ev.peer_id); break;
 
-        case PeerEvent::Unchoke: break;
+        case PeerEvent::Unchoke:
 
         // only a fetch-mode PeerManager emits these
         case PeerEvent::MetadataPiece:

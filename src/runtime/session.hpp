@@ -32,6 +32,8 @@ private:
     void ban(const std::string& host, std::string_view why, uint32_t index);
     void shutdown_session();
 
+    bool fetching() const { return !download_.has_value(); }
+
     struct Download {
         Download(const TorrentFile& torrent, const std::filesystem::path& download_dir,
                  PickStrategy strategy)
