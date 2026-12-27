@@ -30,6 +30,7 @@ public:
 private:
     void greet(uint32_t peer_id);
     void poll_once();
+    void pick_source();
     void start_download();
     void dispatch(const PeerEvent& ev);
     void on_piece(const PeerEvent& ev);
