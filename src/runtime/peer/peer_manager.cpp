@@ -512,6 +512,45 @@ std::vector<PeerEvent> PeerManager::on_download_complete() {
     return events;
 }
 
+std::vector<PeerEvent> PeerManager::attach_metadata() {
+    if (!fetching_) return {};   // a .torrent session never fetched
+
+    // both were sized from the empty info dict in the constructor
+    piece_count_ = static_cast<uint32_t>(torrent_.pieces.size());
+    piece_frequency_.assign(piece_count_, 0);
+
+    std::vector<uint32_t> to_drop;
+    for (auto& c : conns_ | std::views::values) {
+        try {
+            Bitfield bf(piece_count_);
+            if (!c.early_bitfield.empty())
+                bf = Bitfield::from_bytes(c.early_bitfield, piece_count_);
+            for (uint32_t index : c.early_haves) {
+                if (index >= piece_count_) throw std::runtime_error("early have out of range");
+                bf.set(index);   // a duplicate sets the bit again, no harm
+            }
+            c.has_pieces = std::move(bf);
+            apply_availability(c.has_pieces, +1);   // each piece counted once per peer
+        } catch (const std::exception& e) {
+            log(LogLevel::Warn, "peer {} dropped: {}", c.id, e.what());
+            to_drop.push_back(c.id);
+        }
+        c.early_bitfield = {};
+        c.early_haves    = {};
+    }
+
+    std::vector<PeerEvent> events;
+    for (uint32_t id : to_drop)   // after the loop: drop() erases from conns_
+        drop(id, events);
+
+    // before the handshakes: send_extended_handshake() reads it to pick 1 or 0
+    fetching_ = false;
+    for (const auto& c : conns_ | std::views::values)
+        send_extended_handshake(c.id);   // ut_metadata: 0
+
+    return events;
+}
+
 bool PeerManager::can_queue(uint32_t peer_id) const {
     auto it = conns_.find(peer_id);
     if (it == conns_.end()) return false;   // dropped or banned earlier in this batch
