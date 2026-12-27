@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ranges>
 #include <span>
+#include <utility>
 
 #include "core/log.hpp"
 #include "core/peer_id.hpp"
@@ -21,28 +22,30 @@ namespace {
     }
 }
 
-Session::Session(const TorrentFile& torrent, std::vector<Peer> initial_peers,
+Session::Session(TorrentFile torrent, std::vector<Peer> initial_peers,
                  const std::filesystem::path& download_dir, size_t max_peers,
                  uint16_t listen_port, PickStrategy strategy, bool use_trackers)
-    : torrent_(torrent),
+    : torrent_(std::move(torrent)),
       peer_id_(generate_peer_id()),
-      disk_(torrent, download_dir),
-      pieces_(torrent, strategy),
-      peers_(torrent, peer_id_, listen_port, max_peers),
-      trackers_(torrent, peer_id_, listen_port),
+      download_(std::in_place, torrent_, download_dir, strategy),
+      peers_(torrent_, peer_id_, listen_port, max_peers),
+      trackers_(torrent_, peer_id_, listen_port),
       use_trackers_(use_trackers)
 {
-    if (const auto resumed = disk_.load_resume()) {
-        pieces_.adopt(*resumed);
+    auto& disk   = download_->disk;
+    auto& pieces = download_->pieces;
+
+    if (const auto resumed = disk.load_resume()) {
+        pieces.adopt(*resumed);
         log(LogLevel::Info, "fast resume: {}/{} pieces restored, skipping recheck",
-            pieces_.completed(), pieces_.total());
+            pieces.completed(), pieces.total());
     } else {
-        for (uint32_t i = 0; i < pieces_.total(); ++i)
-            pieces_.recheck(i, disk_.read_block(i, 0, piece_size(torrent_, i)));
-        log(LogLevel::Debug, "recheck: {}/{}", pieces_.completed(), pieces_.total());
+        for (uint32_t i = 0; i < pieces.total(); ++i)
+            pieces.recheck(i, disk.read_block(i, 0, piece_size(torrent_, i)));
+        log(LogLevel::Debug, "recheck: {}/{}", pieces.completed(), pieces.total());
     }
 
-    completed_ = pieces_.is_complete();
+    completed_ = pieces.is_complete();
     if (completed_) {
         log(LogLevel::Info, "all pieces already on disk | seeding");
         peers_.set_seeding();
@@ -52,12 +55,12 @@ Session::Session(const TorrentFile& torrent, std::vector<Peer> initial_peers,
 }
 
 void Session::greet(uint32_t id) {
-    auto bf = pieces_.have_bitfield();
+    auto bf = download_->pieces.have_bitfield();
     log(LogLevel::Debug, "greet peer {} ({}/{} pieces)",
-        id, pieces_.completed(), pieces_.total());
+        id, download_->pieces.completed(), download_->pieces.total());
 
     peers_.send_bitfield(id, bf);
-    if (!pieces_.is_complete())
+    if (!download_->pieces.is_complete())
         peers_.send_interested(id);
 }
 
@@ -94,7 +97,7 @@ void Session::run(const std::atomic<bool>& shutdown) {
             const AnnounceParams stats = {
                 .downloaded = downloaded_,
                 .uploaded = uploaded_,
-                .left = pieces_.bytes_left()
+                .left = download_->pieces.bytes_left()
             };
             auto fresh = trackers_.tick(all.subspan(tracker_base), stats);
             if (!fresh.empty()) peers_.add_peers(std::move(fresh));
@@ -106,12 +109,12 @@ void Session::run(const std::atomic<bool>& shutdown) {
             if (stale.empty()) continue;
             log(LogLevel::Debug, "peer {}: {} request(s) timed out", id, stale.size());
             c.snubbed = true;
-            pieces_.release(stale, id);
+            download_->pieces.release(stale, id);
         }
 
-        if (pieces_.is_complete() && !completed_) {
+        if (download_->pieces.is_complete() && !completed_) {
             completed_ = true;
-            disk_.sync();
+            download_->disk.sync();
             for (const auto& ev : peers_.on_download_complete()) dispatch(ev);
             trackers_.on_download_complete();
             log(LogLevel::Info, "download complete in {:.1f} s | seeding",
@@ -138,7 +141,7 @@ void Session::run(const std::atomic<bool>& shutdown) {
         for (auto& [id, c] : peers_.connections()) {
             if (c.peer_choking || c.snubbed) continue;
             while (c.pending.size() < kPipelineDepth) {
-                auto req = pieces_.pick_block(c.has_pieces, availability, id);
+                auto req = download_->pieces.pick_block(c.has_pieces, availability, id);
                 if (!req) break;
                 peers_.send_request(id, *req);
             }
@@ -148,7 +151,7 @@ void Session::run(const std::atomic<bool>& shutdown) {
         // get blocks no healthy peer took, and a piece message can clear the snub.
         for (auto& [id, c] : peers_.connections()) {
             if (c.peer_choking || !c.snubbed || !c.pending.empty()) continue;
-            if (auto req = pieces_.pick_block(c.has_pieces, availability, id))
+            if (auto req = download_->pieces.pick_block(c.has_pieces, availability, id))
                 peers_.send_request(id, *req);
         }
 
@@ -158,7 +161,8 @@ void Session::run(const std::atomic<bool>& shutdown) {
             const double up   = static_cast<double>(uploaded_   - last_up)   / secs / (1024.0 * 1024.0);
 
             log(LogLevel::Info, "{}/{} pieces, {} peers, {:.2f} down / {:.2f} up MiB/s",
-                pieces_.completed(), pieces_.total(), peers_.peer_count(), down, up);
+                download_->pieces.completed(), download_->pieces.total(),
+                peers_.peer_count(), down, up);
 
             last_down = downloaded_;
             last_up   = uploaded_;
@@ -166,15 +170,16 @@ void Session::run(const std::atomic<bool>& shutdown) {
         }
     }
 
-    disk_.sync();
+    download_->disk.sync();
     try {
-        disk_.save_resume(pieces_.have_bitfield());
+        download_->disk.save_resume(download_->pieces.have_bitfield());
     } catch (const std::exception& e) {
         log(LogLevel::Warn, "could not save fast resume data: {}", e.what());
     }
     shutdown_session();
     log(LogLevel::Info, "stopped after {:.1f} s ({}/{} pieces)",
-        static_cast<double>(ms_since(started)) / 1000.0, pieces_.completed(), pieces_.total());
+        static_cast<double>(ms_since(started)) / 1000.0,
+        download_->pieces.completed(), download_->pieces.total());
 }
 
 void Session::dispatch(const PeerEvent& ev) {
@@ -188,7 +193,7 @@ void Session::dispatch(const PeerEvent& ev) {
         case PeerEvent::Request: on_request(ev);    break;
 
         case PeerEvent::Choke:
-        case PeerEvent::Dropped: pieces_.release(ev.released, ev.peer_id); break;
+        case PeerEvent::Dropped: download_->pieces.release(ev.released, ev.peer_id); break;
 
         case PeerEvent::Unchoke: break;
 
@@ -201,7 +206,7 @@ void Session::dispatch(const PeerEvent& ev) {
 void Session::on_piece(const PeerEvent& ev) {
     downloaded_ += ev.block.data.size();
 
-    auto [status, piece, holders] = pieces_.on_block(ev.block);
+    auto [status, piece, holders] = download_->pieces.on_block(ev.block);
 
     // endgame: tell every other peer that held this block to stop. The sender
     // is almost always in 'holders', so > 1 means someone else is too. Rare
@@ -229,16 +234,16 @@ void Session::on_piece(const PeerEvent& ev) {
         case BlockStatus::Incomplete:
             break;
         case BlockStatus::PieceVerified:
-            disk_.write_piece(piece);
+            download_->disk.write_piece(piece);
             peers_.broadcast_have(piece.index);
             log(LogLevel::Debug, "piece {} complete & verified ({}/{})",
-                piece.index, pieces_.completed(), pieces_.total());
+                piece.index, download_->pieces.completed(), download_->pieces.total());
             for (const auto& host : bans_.on_piece_verified(piece))
                 ban(host, "sent a mismatching block of piece", piece.index);
             break;
         case BlockStatus::PieceFailed:
             log(LogLevel::Warn, "piece {} failed ({}/{})",
-                piece.index, pieces_.completed(), pieces_.total());
+                piece.index, download_->pieces.completed(), download_->pieces.total());
             for (const auto& host : bans_.on_piece_failed(piece))
                 ban(host, "was the sole sender of failed piece", piece.index);
             break;
@@ -253,7 +258,7 @@ void Session::ban(const std::string& host, std::string_view why, uint32_t index)
 }
 
 void Session::on_request(const PeerEvent& ev) {
-    if (!pieces_.have_piece(ev.req.piece_index)) {
+    if (!download_->pieces.have_piece(ev.req.piece_index)) {
         log(LogLevel::Debug, "peer {} requested unavailable piece {}; ignoring",
             ev.peer_id, ev.req.piece_index);
         return;
@@ -264,7 +269,7 @@ void Session::on_request(const PeerEvent& ev) {
         return;
     }
     try {
-        auto data = disk_.read_block(ev.req.piece_index, ev.req.offset, ev.req.length);
+        auto data = download_->disk.read_block(ev.req.piece_index, ev.req.offset, ev.req.length);
         peers_.send_piece(ev.peer_id, ev.req.piece_index, ev.req.offset, data);
         uploaded_ += data.size();
     } catch (const std::exception& e) {
@@ -282,7 +287,7 @@ void Session::shutdown_session() {
     const AnnounceParams final_stats{
         .downloaded = downloaded_,
         .uploaded   = uploaded_,
-        .left       = pieces_.bytes_left(),
+        .left       = download_->pieces.bytes_left(),
     };
     const auto deadline = steady_clock::now() + seconds(5);
 
