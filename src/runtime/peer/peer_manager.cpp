@@ -13,10 +13,11 @@
 #include "metainfo/parser.hpp"
 
 namespace {
-    constexpr size_t kMaxQueuedBytes = (1 << 22);  // 4 MiB
-    constexpr size_t kRegularSlots   = 7;
-    constexpr uint8_t kUtMetadataId = 1;
-    constexpr int64_t kMaxMetadataSize = 16 << 20;   // 16 MiB
+    constexpr size_t kMaxQueuedBytes   = 1 << 22;   // 4 MiB
+    constexpr size_t kRegularSlots     = 7;
+    constexpr size_t kMaxEarlyHaves    = 1 << 16;   // 256 KiB per peer
+    constexpr uint8_t kUtMetadataId    = 1;
+    constexpr int64_t kMaxMetadataSize = 16 << 20;  // 16 MiB
 
     constexpr auto   kKeepAliveInterval = std::chrono::seconds(60);
     constexpr auto   kIdleTimeout       = std::chrono::seconds(150);
@@ -599,15 +600,19 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
             break;
 
         case MsgHave: {
-            if (fetching_) {
-                log(LogLevel::Trace, "peer {} <- ingored have (fetching phase)", peer_id);
-                break;
-            }
-
             if (payload_len != 4) throw std::runtime_error("bad have");
             uint32_t index;
             std::memcpy(&index, payload, 4);
             index = ntohl(index);
+
+            if (fetching_) {   // range-checked once the piece count is known
+                if (c.early_haves.size() >= kMaxEarlyHaves)
+                    throw std::runtime_error("too many haves while fetching");
+                c.early_haves.push_back(index);
+                log(LogLevel::Trace, "peer {} <- early have {} (fetching phase)", peer_id, index);
+                break;
+            }
+
             if (index >= c.has_pieces.size()) throw std::runtime_error("have out of range");
 
             if (c.has_pieces.get(index)) {
@@ -621,13 +626,14 @@ void PeerManager::handle_message(uint32_t peer_id, const std::vector<uint8_t>& m
         }
 
         case MsgBitfield: {
-            if (fetching_) {
-                log(LogLevel::Trace, "peer {} <- ingored bitfield (fetching phase)", peer_id);
-                break;
-            }
-
             if (c.got_bitfield) break; // dropping the peer would be valid, but this
             c.got_bitfield = true;     // lenient implementation simply ignores it
+
+            if (fetching_) {
+                c.early_bitfield.assign(payload, payload + payload_len);
+                log(LogLevel::Trace, "peer {} <- early bitfield (fetching phase)", peer_id);
+                break;
+            }
 
             std::vector<uint8_t> raw(payload, payload + payload_len);
             c.has_pieces = Bitfield::from_bytes(raw, c.has_pieces.size());
