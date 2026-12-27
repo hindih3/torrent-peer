@@ -1,6 +1,5 @@
 #include "session.hpp"
 
-#include <chrono>
 #include <cstring>
 #include <ranges>
 #include <span>
@@ -59,6 +58,7 @@ Session::Session(const MagnetLink& magnet, std::vector<Peer> initial_peers,
         uint16_t listen_port, PickStrategy strategy, bool use_trackers)
     : torrent_(make_partial(magnet)),
       peer_id_(generate_peer_id()),
+      fetch_(std::in_place),
       peers_(torrent_, peer_id_, listen_port, max_peers, /*fetching=*/true),
       trackers_(torrent_, peer_id_, listen_port),
       download_dir_(std::move(download_dir)),
@@ -210,6 +210,7 @@ void Session::run(const std::atomic<bool>& shutdown) {
 }
 
 void Session::start_download() {
+    fetch_.reset();     // frees the assembled dict; a no-op for a .torrent session
     download_.emplace(torrent_, download_dir_, strategy_);
 
     auto& disk   = download_->disk;
