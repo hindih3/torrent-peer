@@ -106,6 +106,7 @@ public:
 
     void set_seeding() { am_seeding_ = true; }
     std::vector<PeerEvent> on_download_complete();
+    std::vector<PeerEvent> attach_metadata();
 
     bool is_banned(const std::string& host) const { return banned_.contains(host); }
     bool can_queue(uint32_t peer_id) const;
