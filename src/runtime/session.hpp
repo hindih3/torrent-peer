@@ -31,6 +31,9 @@ private:
     void greet(uint32_t peer_id);
     void poll_once();
     void pick_source();
+    void on_fetch_event(const PeerEvent& ev);
+    void on_metadata_piece(const PeerEvent& ev);
+    void release_source(std::string_view why);
     void start_download();
     void dispatch(const PeerEvent& ev);
     void on_piece(const PeerEvent& ev);

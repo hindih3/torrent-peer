@@ -274,26 +274,91 @@ void Session::start_download() {
 }
 
 void Session::dispatch(const PeerEvent& ev) {
+    // the same in both phases: greet() picks the right greeting itself
+    if (ev.type == PeerEvent::Joined) {
+        if (auto it = peers_.connections().find(ev.peer_id); it != peers_.connections().end())
+            bans_.on_join(ev.peer_id, it->second.peer.host);
+        greet(ev.peer_id);
+        return;
+    }
+    if (fetching()) {
+        on_fetch_event(ev);
+        return;
+    }
+
     switch (ev.type) {
-        case PeerEvent::Joined:
-            if (auto it = peers_.connections().find(ev.peer_id); it != peers_.connections().end())
-                bans_.on_join(ev.peer_id, it->second.peer.host);
-            greet(ev.peer_id);
-            break;
-        case PeerEvent::Piece:   on_piece(ev); break;
-        case PeerEvent::Request: if (!fetching()) on_request(ev); break;
+        case PeerEvent::Piece:   on_piece(ev);   break;
+        case PeerEvent::Request: on_request(ev); break;
 
         case PeerEvent::Choke:
-        case PeerEvent::Dropped:
-            if (!fetching()) download_->pieces.release(ev.released, ev.peer_id);
-            break;
+        case PeerEvent::Dropped: download_->pieces.release(ev.released, ev.peer_id); break;
 
+        case PeerEvent::Joined:     // handled above
         case PeerEvent::Unchoke:
 
-        // only a fetch-mode PeerManager emits these
+        // a late chunk or reject from the same batch of events that finished
+        // the fetch: the info dict is already in use, so there's nothing to do
         case PeerEvent::MetadataPiece:
         case PeerEvent::MetadataReject: break;
     }
+}
+
+// Before the info dict is known there are no pieces to request, serve or
+// release, so only the source's metadata traffic matters.
+void Session::on_fetch_event(const PeerEvent& ev) {
+    const auto& f = *fetch_;
+    if (!f.chunks || ev.peer_id != f.source) return;
+
+    switch (ev.type) {
+        case PeerEvent::MetadataPiece:  on_metadata_piece(ev);                break;
+        case PeerEvent::MetadataReject: release_source("rejected a request"); break;
+        case PeerEvent::Dropped:        release_source("disconnected");       break;
+        default: break;
+    }
+}
+
+void Session::on_metadata_piece(const PeerEvent& ev) {
+    auto& f = *fetch_;
+
+    // a chunk we didn't ask for, or the wrong length: likelier a buggy client
+    // than an attack, and it's in 'tried', so it won't be asked again
+    if (!f.chunks->add(ev.block.piece_index, ev.block.data)) {
+        release_source("sent a bad metadata chunk");
+        return;
+    }
+    f.last_progress = std::chrono::steady_clock::now();
+    if (f.next < f.chunks->chunk_count())
+        peers_.send_metadata_request(f.source, f.next++);   // keep the window full
+    if (!f.chunks->complete()) return;
+
+    auto parsed = parse_info(f.chunks->bytes(), torrent_.info_hash);
+    if (!parsed) {
+        // only the source sent this dict, so it's the one that lied. Release
+        // first, so the Dropped event from the ban finds no source to release
+        const uint32_t id = f.source;
+        release_source("sent metadata that doesn't match the info hash");
+        if (auto it = peers_.connections().find(id); it != peers_.connections().end()) {
+            const std::string host = it->second.peer.host;  // a copy: ban() erases its connection
+            log(LogLevel::Warn, "banning {}: sent a bad info dict", host);
+            for (const auto& drop : peers_.ban(host))
+                dispatch(drop);
+        }
+        return;
+    }
+
+    // the info dict carries no trackers: keep the ones from the magnet link
+    parsed->announce_list = std::move(torrent_.announce_list);
+    torrent_ = std::move(*parsed);
+    log(LogLevel::Info, "metadata received: '{}', {} pieces",
+        torrent_.name, torrent_.pieces.size());
+
+    start_download();   // resets fetch_, so f dangles: nothing may follow this
+}
+
+void Session::release_source(std::string_view why) {
+    auto& f = *fetch_;
+    log(LogLevel::Info, "metadata source peer {} {}; trying another", f.source, why);
+    f.chunks.reset();   // the peer stays in 'tried'; pick_source() moves on
 }
 
 void Session::on_piece(const PeerEvent& ev) {
