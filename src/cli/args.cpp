@@ -71,9 +71,11 @@ Args parse_args(int argc, char* argv[]) {
     }
 
     if (positional.empty() || positional.size() > 2)
-        usage_error("expected <file.torrent> [download-dir]");
+        usage_error("expected <file.torrent | magnet-link> [download-dir]");
 
-    args.torrent_path = positional[0];
+    // only the kind is decided here; main() parses it, as it does the .torrent
+    if (positional[0].starts_with("magnet:")) args.magnet = positional[0];
+    else                                      args.torrent_path = positional[0];
     if (positional.size() == 2) args.out_dir = positional[1];
     return args;
 }
