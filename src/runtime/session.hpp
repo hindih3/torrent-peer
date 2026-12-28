@@ -24,7 +24,6 @@ public:
         std::filesystem::path download_dir, size_t max_peers,
         uint16_t listen_port, PickStrategy strategy, bool use_trackers);
 
-    void fetch(const std::atomic<bool>& shutdown);
     void run(const std::atomic<bool>& shutdown);
 
 private:
