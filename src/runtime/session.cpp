@@ -70,6 +70,7 @@ Session::Session(const MagnetLink& magnet, std::vector<Peer> initial_peers,
       use_trackers_(use_trackers)
 {
     peers_.add_peers(std::move(initial_peers));
+    peers_.add_peers(magnet.peers);
 }
 
 void Session::greet(uint32_t id) {
