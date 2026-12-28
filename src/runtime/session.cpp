@@ -13,6 +13,7 @@ namespace {
     // metadata chunks in flight from the source: libtorrent rejects requests
     // past its own limit, and a reject costs us the source
     constexpr uint32_t kMetadataWindow = 8;
+    constexpr auto kMetadataTimeout = std::chrono::seconds(15); // no chunk from the source for this long
     constexpr auto kRequestTimeout = std::chrono::seconds(15); // before a block goes back in the pool
 
     // announced as 'left' while fetching: the real size is in the info dict we
@@ -150,10 +151,6 @@ void Session::pick_source() {
         peers_.send_metadata_request(f.source, f.next++);
 }
 
-void Session::fetch(const std::atomic<bool>& shutdown) {
-
-}
-
 void Session::run(const std::atomic<bool>& shutdown) {
     const auto started = std::chrono::steady_clock::now();
     auto last_report     = started;
@@ -163,8 +160,22 @@ void Session::run(const std::atomic<bool>& shutdown) {
     uint64_t last_down = downloaded_;   // totals at the last status line
     uint64_t last_up   = uploaded_;
 
+    if (fetching())
+        log(LogLevel::Info, "fetching metadata from the swarm");
+
     while (!shutdown.load()) {
         poll_once();
+
+        // fetch phase: poll_once() keeps peers and trackers going; here we only keep one source working
+        if (fetching()) {
+            auto& f = *fetch_;
+            if (f.chunks && std::chrono::steady_clock::now() - f.last_progress > kMetadataTimeout)
+                release_source("timed out");
+            if (!f.chunks)
+                pick_source();
+            continue;
+        }
+
         const auto cutoff = std::chrono::steady_clock::now() - kRequestTimeout;
         for (auto& [id, c] : peers_.connections()) {
             const auto stale = take_stale(c.pending, cutoff);
@@ -232,16 +243,23 @@ void Session::run(const std::atomic<bool>& shutdown) {
         }
     }
 
-    download_->disk.sync();
-    try {
-        download_->disk.save_resume(download_->pieces.have_bitfield());
-    } catch (const std::exception& e) {
-        log(LogLevel::Warn, "could not save fast resume data: {}", e.what());
+    // a shutdown during the fetch phase leaves no download: nothing to flush or resume
+    if (download_) {
+        download_->disk.sync();
+        try {
+            download_->disk.save_resume(download_->pieces.have_bitfield());
+        } catch (const std::exception& e) {
+            log(LogLevel::Warn, "could not save fast resume data: {}", e.what());
+        }
     }
     shutdown_session();
-    log(LogLevel::Info, "stopped after {:.1f} s ({}/{} pieces)",
-        static_cast<double>(ms_since(started)) / 1000.0,
-        download_->pieces.completed(), download_->pieces.total());
+
+    const double secs = static_cast<double>(ms_since(started)) / 1000.0;
+    if (download_)
+        log(LogLevel::Info, "stopped after {:.1f} s ({}/{} pieces)",
+            secs, download_->pieces.completed(), download_->pieces.total());
+    else
+        log(LogLevel::Info, "stopped after {:.1f} s, before the metadata arrived", secs);
 }
 
 void Session::start_download() {
@@ -445,7 +463,7 @@ void Session::shutdown_session() {
     const AnnounceParams final_stats{
         .downloaded = downloaded_,
         .uploaded   = uploaded_,
-        .left       = download_->pieces.bytes_left(),
+        .left       = fetching() ? kFetchLeft : download_->pieces.bytes_left(),
     };
     const auto deadline = steady_clock::now() + seconds(5);
 
