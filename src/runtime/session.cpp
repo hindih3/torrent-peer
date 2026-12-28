@@ -289,6 +289,17 @@ void Session::start_download() {
         log(LogLevel::Info, "all pieces already on disk | seeding");
         peers_.set_seeding();
     }
+
+    // the second greeting for carried-over peers: they were greeted before the
+    // piece count was known, and a bitfield is only allowed as the first message,
+    // so what we have goes out as haves. This runs inside a single dispatch, so
+    // every connection is a carried-over one and broadcasting reaches exactly
+    // them. A .torrent session has no connections yet, so both loops do nothing
+    for (uint32_t i = 0; i < pieces.total(); ++i)
+        if (pieces.have_piece(i)) peers_.broadcast_have(i);
+    if (!completed_)
+        for (const uint32_t id : peers_.connections() | std::views::keys)
+            peers_.send_interested(id);
 }
 
 void Session::dispatch(const PeerEvent& ev) {
